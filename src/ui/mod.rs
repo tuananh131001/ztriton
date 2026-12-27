@@ -4,28 +4,48 @@ pub mod player_view;
 pub mod settings_view;
 pub mod text_input;
 
-use gpui::{Hsla, RenderImage, rgb};
+use gpui::{Hsla, RenderImage, Rgba, rgb};
 use smallvec::smallvec;
 use std::sync::Arc;
 
-// Infuse-ish dark palette.
 pub fn bg() -> Hsla {
-    rgb(0x0b0d12).into()
+    rgb(0x061417).into()
 }
 pub fn surface() -> Hsla {
-    rgb(0x161a22).into()
+    rgb(0x0a1f23).into()
 }
 pub fn surface_hi() -> Hsla {
-    rgb(0x222834).into()
+    rgb(0x112d33).into()
+}
+pub fn card_bg() -> Hsla {
+    rgb(0x0d262a).into()
 }
 pub fn text() -> Hsla {
-    rgb(0xf2f4f8).into()
+    rgb(0xfbf8ef).into()
 }
 pub fn text_dim() -> Hsla {
-    rgb(0x9aa3b2).into()
+    rgb(0x9cb8b5).into()
+}
+pub fn error() -> Rgba {
+    rgb(0xff8a8a)
 }
 pub fn accent() -> Hsla {
-    rgb(0xf5a623).into()
+    rgb(0xe5c158).into()
+}
+pub fn accent_text() -> Hsla {
+    rgb(0x161104).into()
+}
+pub fn badge_bg() -> Hsla {
+    gpui::rgba(0xe5c15824).into()
+}
+pub fn badge_border() -> Hsla {
+    gpui::rgba(0xe5c15861).into()
+}
+pub fn gold_border() -> Hsla {
+    gpui::rgba(0xe5c1582e).into()
+}
+pub fn card_border() -> Hsla {
+    gpui::rgba(0xffffff17).into()
 }
 
 /// Decode an encoded image (jpg/png/webp), downscale to `max_w`, and convert
@@ -128,9 +148,165 @@ pub fn magnifier_icon(size: f32) -> impl gpui::IntoElement {
     .flex_none()
 }
 
+/// Golden trident brand mark `size` points square.
+pub fn trident_icon(size: f32) -> impl gpui::IntoElement {
+    use gpui::{PathBuilder, Styled, canvas, point, px};
+    canvas(
+        |_, _, _| {},
+        |bounds, (), window, _| {
+            let unit = bounds.size.width / 24.;
+            let at = |x: f32, y: f32| point(bounds.origin.x + unit * x, bounds.origin.y + unit * y);
+            let mut path = PathBuilder::stroke(unit * 2.0);
+            path.move_to(at(12., 2.));
+            path.line_to(at(12., 22.));
+            path.move_to(at(6., 5.));
+            path.line_to(at(6., 9.));
+            path.arc_to(point(unit * 6., unit * 6.), px(0.), false, false, at(18., 9.));
+            path.line_to(at(18., 5.));
+            path.move_to(at(12., 2.));
+            path.line_to(at(10.2, 4.8));
+            path.move_to(at(12., 2.));
+            path.line_to(at(13.8, 4.8));
+            path.move_to(at(6., 5.));
+            path.line_to(at(4.4, 7.2));
+            path.move_to(at(18., 5.));
+            path.line_to(at(19.6, 7.2));
+            path.move_to(at(9., 19.));
+            path.line_to(at(15., 19.));
+            match path.build() {
+                Ok(path) => window.paint_path(path, accent()),
+                Err(error) => log::warn!("could not draw the trident icon: {error:?}"),
+            }
+        },
+    )
+    .size(px(size))
+    .flex_none()
+}
+
+/// Atmospheric Gilded Atlantis backdrop: temple glow, fluted columns, trident watermark and waves.
+pub fn atlantis_background() -> impl gpui::IntoElement {
+    use gpui::{
+        ParentElement, PathBuilder, Styled, canvas, div, linear_color_stop, linear_gradient, point,
+        px, rgba,
+    };
+
+    let column = |right: f32, top: f32, width: f32, opacity: f32| {
+        div()
+            .absolute()
+            .right(px(right))
+            .top(px(top))
+            .bottom_0()
+            .w(px(width))
+            .rounded_sm()
+            .opacity(opacity)
+            .bg(linear_gradient(
+                180.,
+                linear_color_stop(rgba(0xe5c1581a), 0.),
+                linear_color_stop(rgba(0xe5c15800), 1.),
+            ))
+    };
+
+    let motifs = canvas(
+        |_, _, _| {},
+        |bounds, (), window, _| {
+            let width = f32::from(bounds.size.width);
+            let height = f32::from(bounds.size.height);
+            if width <= 0. || height <= 0. {
+                return;
+            }
+            let origin_x = f32::from(bounds.origin.x);
+            let origin_y = f32::from(bounds.origin.y);
+
+            let trident_scale = (width / 1400.).clamp(0.7, 1.35);
+            let base_x = origin_x + width - 360. * trident_scale;
+            let base_y = origin_y + (height * 0.42).max(340.);
+            let at = |x: f32, y: f32| point(px(base_x + x * trident_scale), px(base_y + y * trident_scale));
+            let mut trident = PathBuilder::stroke(px(2.5 * trident_scale));
+            trident.move_to(at(120., 20.));
+            trident.line_to(at(120., 340.));
+            trident.move_to(at(55., 70.));
+            trident.line_to(at(55., 140.));
+            trident.arc_to(
+                point(px(65. * trident_scale), px(40. * trident_scale)),
+                px(0.),
+                false,
+                false,
+                at(185., 140.),
+            );
+            trident.line_to(at(185., 70.));
+            trident.move_to(at(120., 20.));
+            trident.line_to(at(106., 46.));
+            trident.move_to(at(120., 20.));
+            trident.line_to(at(134., 46.));
+            trident.move_to(at(55., 70.));
+            trident.line_to(at(43., 92.));
+            trident.move_to(at(185., 70.));
+            trident.line_to(at(197., 92.));
+            match trident.build() {
+                Ok(path) => window.paint_path(path, rgba(0xe5c1581f)),
+                Err(error) => log::warn!("could not draw the background trident: {error:?}"),
+            }
+
+            let mut draw_wave = |baseline_y: f32, amplitude: f32, stroke: f32, color: gpui::Rgba| {
+                let mut wave = PathBuilder::stroke(px(stroke));
+                let segments = 64usize;
+                for step in 0..=segments {
+                    let fraction = step as f32 / segments as f32;
+                    let x = origin_x + width * fraction;
+                    let angle = fraction * std::f32::consts::TAU * 4.0;
+                    let y = baseline_y - angle.sin() * amplitude;
+                    if step == 0 {
+                        wave.move_to(point(px(x), px(y)));
+                    } else {
+                        wave.line_to(point(px(x), px(y)));
+                    }
+                }
+                match wave.build() {
+                    Ok(path) => window.paint_path(path, color),
+                    Err(error) => log::warn!("could not draw a background wave: {error:?}"),
+                }
+            };
+            draw_wave(origin_y + height - 64., 14., 1.5, rgba(0xe5c15829));
+            draw_wave(origin_y + height - 38., 14., 1.2, rgba(0x2dd4bf1f));
+        },
+    )
+    .absolute()
+    .inset_0();
+
+    div()
+        .absolute()
+        .inset_0()
+        .overflow_hidden()
+        .bg(bg())
+        .child(
+            div()
+                .absolute()
+                .inset_0()
+                .bg(linear_gradient(
+                    225.,
+                    linear_color_stop(rgba(0xe5c15824), 0.),
+                    linear_color_stop(rgba(0x06141700), 0.58),
+                )),
+        )
+        .child(
+            div()
+                .absolute()
+                .inset_0()
+                .bg(linear_gradient(
+                    150.,
+                    linear_color_stop(rgba(0x134e4a2b), 0.),
+                    linear_color_stop(rgba(0x06141700), 0.65),
+                )),
+        )
+        .child(column(258., 60., 22., 1.0))
+        .child(column(222., 60., 22., 1.0))
+        .child(column(142., 100., 18., 0.6))
+        .child(motifs)
+}
+
 /// Top-right control that toggles native fullscreen (also bound to ctrl-cmd-f).
 pub fn fullscreen_button(id: &'static str, is_fullscreen: bool) -> gpui::Stateful<gpui::Div> {
-    use gpui::{InteractiveElement, ParentElement, StatefulInteractiveElement, Styled, div};
+    use gpui::{InteractiveElement, ParentElement, StatefulInteractiveElement, Styled, div, rgba};
     div()
         .id(id)
         .flex()
@@ -140,11 +316,13 @@ pub fn fullscreen_button(id: &'static str, is_fullscreen: bool) -> gpui::Statefu
         .px_3()
         .py_1()
         .rounded_md()
-        .bg(surface_hi())
+        .bg(rgba(0xffffff0f))
+        .border_1()
+        .border_color(rgba(0xffffff1f))
         .text_sm()
         .text_color(text())
         .cursor_pointer()
-        .hover(|s| s.bg(accent()).text_color(bg()))
+        .hover(|s| s.bg(accent()).border_color(accent()).text_color(accent_text()))
         .child(if is_fullscreen { "Exit Full Screen" } else { "Full Screen" })
         .child(div().text_xs().opacity(0.7).child("⌃⌘F"))
         .on_click(|_, window, _| window.toggle_fullscreen())

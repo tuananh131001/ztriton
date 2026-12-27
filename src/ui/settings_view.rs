@@ -82,7 +82,7 @@ impl SettingsView {
                 .text_sm()
                 .cursor_pointer()
                 .bg(if chosen { accent() } else { surface_hi() })
-                .text_color(if chosen { bg() } else { text() })
+                .text_color(if chosen { accent_text() } else { text() })
                 .when(!chosen, |d| d.hover(|s| s.bg(surface())))
                 .child(label(option))
                 .on_click(cx.listener(move |this, _, _, cx| this.update(cx, |settings| apply(settings, option))))
@@ -157,7 +157,7 @@ impl Render for SettingsView {
             .flex_col()
             .gap_8()
             .text_color(text())
-            .when_some(self.error.clone(), |d, error| d.child(div().text_sm().text_color(gpui::red()).child(error)))
+            .when_some(self.error.clone(), |d, message| d.child(div().text_sm().text_color(error()).child(message)))
             .child(Self::section(
                 "Resolution",
                 "The largest picture size to accept. The server downscales anything bigger.",

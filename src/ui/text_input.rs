@@ -492,7 +492,7 @@ impl Element for TextElement {
                         point(bounds.left() + line.x_for_index(sel.start), bounds.top()),
                         point(bounds.left() + line.x_for_index(sel.end), bounds.bottom()),
                     ),
-                    rgba(0xf5a62355),
+                    rgba(0xe5c15855),
                 )),
                 None,
             )

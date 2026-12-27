@@ -173,7 +173,6 @@ impl Render for LoginView {
             .flex()
             .items_center()
             .justify_center()
-            .bg(bg())
             .child(
                 div()
                     .id("login-card")
@@ -186,7 +185,7 @@ impl Render for LoginView {
                     .bg(surface())
                     .shadow_lg()
                     .border_1()
-                    .border_color(rgba(0xffffff12))
+                    .border_color(gold_border())
                     .child(div().text_3xl().font_weight(FontWeight::BOLD).text_color(text()).child("ztriton"))
                     .child(div().text_sm().text_color(text_dim()).pb_2().child("Sign in to your Jellyfin server"))
                     .child(div().flex().flex_col().gap_1().child(Self::label("Server")).child(self.server.clone()))
@@ -210,7 +209,7 @@ impl Render for LoginView {
                                     .text_xs()
                                     .border_1()
                                     .border_color(if remember { accent() } else { text_dim() })
-                                    .when(remember, |d| d.bg(accent()).text_color(bg()).child("✓")),
+                                    .when(remember, |d| d.bg(accent()).text_color(accent_text()).child("✓")),
                             )
                             .child(div().text_sm().text_color(text()).child("Remember me (saved in Keychain)")),
                     )
@@ -222,7 +221,7 @@ impl Render for LoginView {
                             .rounded_md()
                             .bg(rgba(0xff4d4f26))
                             .text_sm()
-                            .text_color(gpui::rgb(0xff8a8a))
+                            .text_color(error())
                             .child(e)
                     }))
                     .child(
@@ -235,7 +234,7 @@ impl Render for LoginView {
                             .justify_center()
                             .font_weight(FontWeight::SEMIBOLD)
                             .bg(accent())
-                            .text_color(bg())
+                            .text_color(accent_text())
                             .when(busy, |d| d.opacity(0.6))
                             .when(!busy, |d| d.cursor_pointer().hover(|s| s.opacity(0.85)))
                             .on_click(cx.listener(|this, _, w, cx| this.submit(&Submit, w, cx)))
