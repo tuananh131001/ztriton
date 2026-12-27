@@ -8,7 +8,6 @@ use gpui::{Hsla, RenderImage, Rgba, rgb};
 use smallvec::smallvec;
 use std::sync::Arc;
 
-// Gilded Atlantis palette (Design 02).
 pub fn bg() -> Hsla {
     rgb(0x061417).into()
 }

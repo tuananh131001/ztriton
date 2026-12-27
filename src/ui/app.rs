@@ -202,6 +202,7 @@ impl ZtritonApp {
         self.hero_index = 0;
         self.release_images(window);
         self.jf = Some(jf.clone());
+        self.reload_resume();
         window.focus(&self.focus);
         self.load_home(jf, cx);
         cx.notify();
@@ -276,13 +277,20 @@ impl ZtritonApp {
                             views.len(),
                             shelves.iter().map(|s| format!("{} ({})", s.title, s.items.len())).collect::<Vec<_>>().join(", ")
                         ));
+                        this.error = None;
                         this.views = views;
                         this.shelves = shelves;
                         this.hero_index = 0;
                         this.reload_resume();
                         this.maybe_autoplay(cx);
                     }
-                    Err(e) => this.error = Some(format!("{e:#}")),
+                    Err(e) => {
+                        if this.shelves.is_empty() {
+                            this.error = Some(format!("{e:#}"));
+                        } else {
+                            log::warn!("could not refresh home shelves: {e:#}");
+                        }
+                    }
                 }
                 cx.notify();
             })
@@ -851,6 +859,76 @@ impl ZtritonApp {
             .into_any_element()
     }
 
+    fn search_button(&self, label: &'static str, cx: &mut Context<Self>) -> impl IntoElement {
+        div()
+            .id("search")
+            .flex()
+            .flex_none()
+            .items_center()
+            .gap_2()
+            .px_3()
+            .py_1()
+            .rounded_md()
+            .bg(rgba(0x00000052))
+            .border_1()
+            .border_color(rgba(0xffffff1f))
+            .text_sm()
+            .text_color(text_dim())
+            .cursor_pointer()
+            .hover(|s| s.border_color(accent()).text_color(text()))
+            .child(magnifier_icon(14.))
+            .child(label)
+            .child(
+                div()
+                    .px_1()
+                    .rounded(px(4.))
+                    .bg(rgba(0xffffff14))
+                    .text_xs()
+                    .child("⌘F"),
+            )
+            .on_click(cx.listener(|this, _, window, cx| this.open_search(&OpenSearch, window, cx)))
+    }
+
+    fn settings_button(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        div()
+            .id("settings")
+            .flex()
+            .flex_none()
+            .items_center()
+            .gap_1p5()
+            .px_3()
+            .py_1()
+            .rounded_md()
+            .bg(rgba(0xffffff0f))
+            .border_1()
+            .border_color(rgba(0xffffff1f))
+            .text_sm()
+            .text_color(text())
+            .cursor_pointer()
+            .hover(|s| s.bg(accent()).border_color(accent()).text_color(accent_text()))
+            .child("Settings")
+            .child(div().text_xs().opacity(0.7).child("⌘,"))
+            .on_click(cx.listener(|this, _, window, cx| this.open_settings(&OpenSettings, window, cx)))
+    }
+
+    fn sign_out_button(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        div()
+            .id("sign-out")
+            .flex_none()
+            .px_3()
+            .py_1()
+            .rounded_md()
+            .bg(rgba(0xffffff0f))
+            .border_1()
+            .border_color(rgba(0xffffff1f))
+            .text_sm()
+            .text_color(text_dim())
+            .cursor_pointer()
+            .hover(|s| s.bg(accent()).border_color(accent()).text_color(accent_text()))
+            .child("Sign Out")
+            .on_click(cx.listener(|this, _, window, cx| this.sign_out(&SignOut, window, cx)))
+    }
+
     fn home_nav(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let views = self.views.clone();
         div()
@@ -932,73 +1010,9 @@ impl ZtritonApp {
                     .items_center()
                     .gap_2()
                     .when(self.jf.is_some(), |d| {
-                        d.child(
-                            div()
-                                .id("search")
-                                .flex()
-                                .flex_none()
-                                .items_center()
-                                .gap_2()
-                                .px_3()
-                                .py_1()
-                                .rounded_md()
-                                .bg(rgba(0x00000052))
-                                .border_1()
-                                .border_color(rgba(0xffffff1f))
-                                .text_sm()
-                                .text_color(text_dim())
-                                .cursor_pointer()
-                                .hover(|s| s.border_color(accent()).text_color(text()))
-                                .child(magnifier_icon(14.))
-                                .child("Search library…")
-                                .child(
-                                    div()
-                                        .px_1()
-                                        .rounded(px(4.))
-                                        .bg(rgba(0xffffff14))
-                                        .text_xs()
-                                        .child("⌘F"),
-                                )
-                                .on_click(cx.listener(|this, _, window, cx| this.open_search(&OpenSearch, window, cx))),
-                        )
-                        .child(
-                            div()
-                                .id("settings")
-                                .flex()
-                                .flex_none()
-                                .items_center()
-                                .gap_1p5()
-                                .px_3()
-                                .py_1()
-                                .rounded_md()
-                                .bg(rgba(0xffffff0f))
-                                .border_1()
-                                .border_color(rgba(0xffffff1f))
-                                .text_sm()
-                                .text_color(text())
-                                .cursor_pointer()
-                                .hover(|s| s.bg(accent()).border_color(accent()).text_color(accent_text()))
-                                .child("Settings")
-                                .child(div().text_xs().opacity(0.7).child("⌘,"))
-                                .on_click(cx.listener(|this, _, window, cx| this.open_settings(&OpenSettings, window, cx))),
-                        )
-                        .child(
-                            div()
-                                .id("sign-out")
-                                .flex_none()
-                                .px_3()
-                                .py_1()
-                                .rounded_md()
-                                .bg(rgba(0xffffff0f))
-                                .border_1()
-                                .border_color(rgba(0xffffff1f))
-                                .text_sm()
-                                .text_color(text_dim())
-                                .cursor_pointer()
-                                .hover(|s| s.bg(accent()).border_color(accent()).text_color(accent_text()))
-                                .child("Sign Out")
-                                .on_click(cx.listener(|this, _, window, cx| this.sign_out(&SignOut, window, cx))),
-                        )
+                        d.child(self.search_button("Search library…", cx))
+                            .child(self.settings_button(cx))
+                            .child(self.sign_out_button(cx))
                     })
                     .child(fullscreen_button("fullscreen", self.fullscreen)),
             )
@@ -1269,57 +1283,9 @@ impl ZtritonApp {
             .when(can_back, |d| d.child(self.back_button(cx)))
             .child(div().text_3xl().font_weight(FontWeight::BOLD).text_color(text()).child(title))
             .child(div().flex_1())
-            .when(searchable && self.jf.is_some(), |d| {
-                d.child(
-                    div()
-                        .id("search")
-                        .flex()
-                        .flex_none()
-                        .items_center()
-                        .gap_2()
-                        .px_3()
-                        .py_1()
-                        .rounded_md()
-                        .bg(surface_hi())
-                        .text_sm()
-                        .text_color(text())
-                        .cursor_pointer()
-                        .hover(|s| s.bg(accent()).text_color(accent_text()))
-                        .child(magnifier_icon(14.))
-                        .child("Search")
-                        .child(div().text_xs().opacity(0.7).child("⌘F"))
-                        .on_click(cx.listener(|this, _, window, cx| this.open_search(&OpenSearch, window, cx))),
-                )
-            })
+            .when(searchable && self.jf.is_some(), |d| d.child(self.search_button("Search", cx)))
             .when(!can_back && self.jf.is_some(), |d| {
-                d.child(
-                    div()
-                        .id("settings")
-                        .px_3()
-                        .py_1()
-                        .rounded_md()
-                        .bg(surface_hi())
-                        .text_sm()
-                        .text_color(text_dim())
-                        .cursor_pointer()
-                        .hover(|s| s.bg(accent()).text_color(accent_text()))
-                        .child("Settings")
-                        .on_click(cx.listener(|this, _, window, cx| this.open_settings(&OpenSettings, window, cx))),
-                )
-                .child(
-                    div()
-                        .id("sign-out")
-                        .px_3()
-                        .py_1()
-                        .rounded_md()
-                        .bg(surface_hi())
-                        .text_sm()
-                        .text_color(text_dim())
-                        .cursor_pointer()
-                        .hover(|s| s.bg(accent()).text_color(accent_text()))
-                        .child("Sign Out")
-                        .on_click(cx.listener(|this, _, window, cx| this.sign_out(&SignOut, window, cx))),
-                )
+                d.child(self.settings_button(cx)).child(self.sign_out_button(cx))
             })
             .child(fullscreen_button("fullscreen", self.fullscreen))
     }
@@ -1357,23 +1323,6 @@ impl ZtritonApp {
             .child(
                 div()
                     .flex()
-                    .flex_wrap()
-                    .items_center()
-                    .gap_2()
-                    .px_8()
-                    .pt_4()
-                    .pb_1()
-                    .children((0..4).map(|index| {
-                        div()
-                            .w(px(if index == 0 { 96. } else { 76. }))
-                            .h(px(26.))
-                            .rounded_full()
-                            .bg(surface_hi())
-                    })),
-            )
-            .child(
-                div()
-                    .flex()
                     .flex_col()
                     .gap_3()
                     .pt_6()
@@ -1400,8 +1349,34 @@ impl ZtritonApp {
             return div()
                 .flex()
                 .flex_col()
+                .gap_4()
                 .child(self.header("ztriton".into(), false, true, cx))
                 .child(div().px_8().text_color(error()).child(format!("Error: {err}")))
+                .when(self.jf.is_some(), |d| {
+                    d.child(
+                        div().flex().px_8().child(
+                            div()
+                                .id("retry-home")
+                                .px_4()
+                                .py_2()
+                                .rounded_md()
+                                .bg(accent())
+                                .text_sm()
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(accent_text())
+                                .cursor_pointer()
+                                .hover(|s| s.opacity(0.9))
+                                .child("Retry")
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    if let Some(jf) = this.jf.clone() {
+                                        this.error = None;
+                                        this.load_home(jf, cx);
+                                        cx.notify();
+                                    }
+                                })),
+                        ),
+                    )
+                })
                 .into_any_element();
         }
         if self.jf.is_none() {
@@ -1418,44 +1393,6 @@ impl ZtritonApp {
             return self.render_home_loading(cx);
         }
 
-        let views = self.views.clone();
-        let library_tabs = div()
-            .flex()
-            .flex_wrap()
-            .items_center()
-            .gap_2()
-            .px_8()
-            .pt_4()
-            .pb_1()
-            .child(
-                div()
-                    .flex_none()
-                    .px_1()
-                    .py_1p5()
-                    .text_xs()
-                    .font_weight(FontWeight::BOLD)
-                    .text_color(text_dim())
-                    .child("All Libraries"),
-            )
-            .children(views.into_iter().map(|v| {
-                let vv = v.clone();
-                div()
-                    .id(SharedString::from(format!("view-{}", v.id)))
-                    .px_3p5()
-                    .py_1p5()
-                    .rounded_full()
-                    .bg(rgba(0x0a1f23c7))
-                    .border_1()
-                    .border_color(rgba(0xffffff1f))
-                    .text_xs()
-                    .font_weight(FontWeight::MEDIUM)
-                    .text_color(text_dim())
-                    .cursor_pointer()
-                    .hover(|s| s.border_color(accent()).text_color(text()))
-                    .child(v.name.clone())
-                    .on_click(cx.listener(move |this, _, window, cx| this.open(vv.clone(), window, cx)))
-            }));
-
         let hero_pool = self.hero_pool();
         let hero = self.render_hero(&hero_pool, cx);
 
@@ -1469,7 +1406,6 @@ impl ZtritonApp {
                 .flex()
                 .flex_col()
                 .child(hero)
-                .child(library_tabs)
                 .child(
                     div()
                         .flex()
@@ -1496,15 +1432,13 @@ impl ZtritonApp {
             .overflow_y_scroll()
             .flex()
             .flex_col()
-            .child(hero)
-            .child(library_tabs);
+            .child(hero);
         let mut ranked_shown = false;
         for (i, (title, items, wide)) in shelves.into_iter().enumerate() {
             let use_ranks = !wide && !ranked_shown;
             if use_ranks {
                 ranked_shown = true;
             }
-            let display_title = if use_ranks { "Top 6 in Your Vault · Gilded Picks".to_string() } else { title };
             let cards: Vec<AnyElement> = if use_ranks {
                 items
                     .iter()
@@ -1520,7 +1454,7 @@ impl ZtritonApp {
             } else {
                 items.iter().map(|it| self.poster_card(it, wide, cx)).collect()
             };
-            col = col.child(shelf(("shelf", i).into(), display_title, cards));
+            col = col.child(shelf(("shelf", i).into(), title, cards));
         }
         col.child(div().h(px(40.))).into_any_element()
     }
