@@ -103,6 +103,9 @@ pub struct ZtritonApp {
     stack: Vec<Screen>,
     shelves: Vec<Shelf>,
     views: Vec<Item>,
+    hero_index: usize,
+    home_loading: bool,
+    resume: ResumeStore,
     images: HashMap<String, ImgState>,
     focus: FocusHandle,
     autoplay: Option<String>,
@@ -130,6 +133,9 @@ impl ZtritonApp {
             stack: vec![Screen::Home],
             shelves: vec![],
             views: vec![],
+            hero_index: 0,
+            home_loading: false,
+            resume: ResumeStore::default(),
             images: HashMap::new(),
             focus,
             autoplay,
@@ -193,6 +199,7 @@ impl ZtritonApp {
         self.stack = vec![Screen::Home];
         self.shelves.clear();
         self.views.clear();
+        self.hero_index = 0;
         self.release_images(window);
         self.jf = Some(jf.clone());
         window.focus(&self.focus);
@@ -221,12 +228,15 @@ impl ZtritonApp {
         .detach();
         self.shelves.clear();
         self.views.clear();
+        self.hero_index = 0;
+        self.home_loading = false;
         self.release_images(window);
         cx.notify();
     }
 
     fn load_home(&mut self, jf: Jellyfin, cx: &mut Context<Self>) {
         let generation = self.generation;
+        self.home_loading = true;
         cx.spawn(async move |this, cx| {
             let res = cx
                 .background_executor()
@@ -256,6 +266,7 @@ impl ZtritonApp {
                 if this.generation != generation {
                     return; // signed out / in again meanwhile
                 }
+                this.home_loading = false;
                 match res {
                     Ok((jf, views, shelves)) => {
                         proof_log(format!(
@@ -267,6 +278,8 @@ impl ZtritonApp {
                         ));
                         this.views = views;
                         this.shelves = shelves;
+                        this.hero_index = 0;
+                        this.reload_resume();
                         this.maybe_autoplay(cx);
                     }
                     Err(e) => this.error = Some(format!("{e:#}")),
@@ -520,15 +533,16 @@ impl ZtritonApp {
         cx.notify();
     }
 
+    fn reload_resume(&mut self) {
+        match ResumeStore::load() {
+            Ok(store) => self.resume = store,
+            Err(e) => log::warn!("could not read resume positions: {e:#}"),
+        }
+    }
+
     fn start_position(&self, item: &Item) -> f64 {
         let Some(jf) = &self.jf else { return item.resume_secs() };
-        match ResumeStore::load() {
-            Ok(store) => store.start_position(&jf.user_id, item),
-            Err(e) => {
-                log::warn!("could not read resume positions: {e:#}");
-                item.resume_secs()
-            }
-        }
+        self.resume.start_position(&jf.user_id, item)
     }
 
     fn push_detail(&mut self, item: Item) {
@@ -583,6 +597,7 @@ impl ZtritonApp {
                     drop(this.stack.pop());
                     this.push_detail(episode.clone());
                 }
+                this.reload_resume();
                 let start = this.start_position(episode);
                 this.play(episode.clone(), start, window, cx);
             }
@@ -594,6 +609,7 @@ impl ZtritonApp {
             }
             // The player saved its position before emitting Closed; show it now
             // rather than only once (and if) the server answers.
+            this.reload_resume();
             let local = match this.stack.last() {
                 Some(Screen::Detail { item, .. }) if item.id == item_id => Some(this.start_position(item)),
                 _ => None,
@@ -602,6 +618,11 @@ impl ZtritonApp {
                 *resume_secs = resume;
             }
             this.refresh_detail(item_id.clone(), cx);
+            if matches!(this.stack.last(), Some(Screen::Home))
+                && let Some(jf) = this.jf.clone()
+            {
+                this.load_home(jf, cx);
+            }
             window.focus(&this.focus);
         })
         .detach();
@@ -629,6 +650,21 @@ impl ZtritonApp {
 
     // ------------------------------------------------------------------ views
 
+    fn hero_pool(&self) -> Vec<Item> {
+        let mut pool = Vec::new();
+        for shelf in &self.shelves {
+            for item in &shelf.items {
+                if pool.len() >= 5 {
+                    return pool;
+                }
+                if !pool.iter().any(|existing: &Item| existing.id == item.id) {
+                    pool.push(item.clone());
+                }
+            }
+        }
+        pool
+    }
+
     fn poster_card(&mut self, item: &Item, wide: bool, cx: &mut Context<Self>) -> AnyElement {
         let (w, h) = if wide { (WIDE_W, WIDE_H) } else { (POSTER_W, POSTER_H) };
         let kind = if wide { "Thumb" } else { "Primary" };
@@ -644,27 +680,47 @@ impl ZtritonApp {
         let image = self.image(url, image_width, cx);
         let progress = item.user_data.as_ref().and_then(|u| u.played_percentage).unwrap_or(0.0);
         let played = item.user_data.as_ref().map(|u| u.played).unwrap_or(false);
+        let remaining = if wide && progress > 0.0 && progress < 100.0 {
+            item.runtime_secs().map(|runtime| {
+                let left = (runtime - item.resume_secs()).max(0.0);
+                format!("{} left", fmt_runtime(left))
+            })
+        } else {
+            None
+        };
+        let rating_badge = if wide {
+            None
+        } else {
+            item.community_rating.map(|rating| format!("★ {rating:.1}"))
+        };
+        let detail_is_remaining = remaining.is_some();
+        let card_detail = remaining.or_else(|| (!wide).then(|| item.kind.clone()));
+        let hover_group = SharedString::from(format!("card-hover-{}-{}", item.id, wide));
         let it = item.clone();
 
         div()
             .id(SharedString::from(format!("card-{}-{}", item.id, wide)))
+            .group(hover_group.clone())
             .flex()
             .flex_col()
-            .gap_2()
             .w(px(w))
             .flex_none()
+            .rounded(px(8.))
+            .overflow_hidden()
+            .bg(card_bg())
+            .border_1()
+            .border_color(card_border())
+            .shadow_lg()
             .cursor_pointer()
+            .hover(|s| s.border_color(accent()))
             .on_click(cx.listener(move |this, _, window, cx| this.open(it.clone(), window, cx)))
             .child(
                 div()
                     .relative()
                     .w(px(w))
                     .h(px(h))
-                    .rounded_lg()
                     .overflow_hidden()
                     .bg(surface_hi())
-                    .shadow_lg()
-                    .hover(|s| s.border_2().border_color(accent()))
                     .child(match image {
                         Some(i) => img(i).size_full().object_fit(ObjectFit::Cover).into_any_element(),
                         None => div()
@@ -678,6 +734,49 @@ impl ZtritonApp {
                             .child(item.name.clone())
                             .into_any_element(),
                     })
+                    .child(
+                        div()
+                            .absolute()
+                            .inset_0()
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .bg(rgba(0x00000052))
+                            .opacity(0.)
+                            .group_hover(hover_group, |s| s.opacity(1.))
+                            .child(
+                                div()
+                                    .size(px(40.))
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .rounded_full()
+                                    .bg(accent())
+                                    .text_sm()
+                                    .font_weight(FontWeight::BOLD)
+                                    .text_color(accent_text())
+                                    .shadow_lg()
+                                    .child("▶"),
+                            ),
+                    )
+                    .when_some(rating_badge, |d, badge| {
+                        d.child(
+                            div()
+                                .absolute()
+                                .top_2()
+                                .left_2()
+                                .px_1p5()
+                                .py_0p5()
+                                .rounded(px(4.))
+                                .bg(rgba(0x061417bf))
+                                .border_1()
+                                .border_color(badge_border())
+                                .text_xs()
+                                .font_weight(FontWeight::BOLD)
+                                .text_color(accent())
+                                .child(badge),
+                        )
+                    })
                     .when(progress > 0.0 && progress < 100.0, |d| {
                         d.child(
                             div()
@@ -686,7 +785,7 @@ impl ZtritonApp {
                                 .left_0()
                                 .w_full()
                                 .h(px(4.))
-                                .bg(rgba(0x00000099))
+                                .bg(rgba(0xffffff33))
                                 .child(div().h_full().w(px(w * progress as f32 / 100.)).bg(accent())),
                         )
                     })
@@ -694,13 +793,14 @@ impl ZtritonApp {
                         d.child(
                             div()
                                 .absolute()
-                                .top_1()
-                                .right_1()
-                                .px_1()
+                                .top_2()
+                                .right_2()
+                                .px_1p5()
                                 .rounded_sm()
                                 .bg(accent())
                                 .text_xs()
-                                .text_color(bg())
+                                .font_weight(FontWeight::BOLD)
+                                .text_color(accent_text())
                                 .child("✓"),
                         )
                     }),
@@ -709,8 +809,437 @@ impl ZtritonApp {
                 div()
                     .flex()
                     .flex_col()
-                    .child(div().text_sm().text_color(text()).truncate().child(item.name.clone()))
-                    .child(div().text_xs().text_color(text_dim()).truncate().child(item.subtitle())),
+                    .gap_0p5()
+                    .px_3()
+                    .py_2()
+                    .child(div().text_sm().font_weight(FontWeight::SEMIBOLD).text_color(text()).truncate().child(item.name.clone()))
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .gap_2()
+                            .text_xs()
+                            .text_color(text_dim())
+                            .child(div().truncate().child(item.subtitle()))
+                            .when_some(card_detail, |d, detail| {
+                                let color = if detail_is_remaining { accent() } else { text_dim() };
+                                d.child(div().flex_none().text_color(color).child(detail))
+                            }),
+                    ),
+            )
+            .into_any_element()
+    }
+
+    fn ranked_poster_card(&mut self, rank: usize, item: &Item, cx: &mut Context<Self>) -> AnyElement {
+        div()
+            .flex()
+            .items_end()
+            .flex_none()
+            .child(
+                div()
+                    .font_family("Georgia")
+                    .text_size(px(74.))
+                    .line_height(px(62.))
+                    .font_weight(FontWeight::BOLD)
+                    .text_color(rgba(0xe5c15899))
+                    .mr(px(-12.))
+                    .pb_2()
+                    .child(rank.to_string()),
+            )
+            .child(self.poster_card(item, false, cx))
+            .into_any_element()
+    }
+
+    fn home_nav(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let views = self.views.clone();
+        div()
+            .flex()
+            .items_center()
+            .justify_between()
+            .gap_4()
+            .px_8()
+            .py_4()
+            .bg(linear_gradient(
+                180.,
+                linear_color_stop(rgba(0x061417eb), 0.),
+                linear_color_stop(rgba(0x06141700), 1.),
+            ))
+            .child(
+                div()
+                    .flex()
+                    .flex_1()
+                    .min_w_0()
+                    .items_center()
+                    .gap_6()
+                    .child(
+                        div()
+                            .flex()
+                            .flex_none()
+                            .items_center()
+                            .gap_2()
+                            .child(trident_icon(22.))
+                            .child(
+                                div()
+                                    .text_xl()
+                                    .font_weight(FontWeight::EXTRA_BOLD)
+                                    .text_color(text())
+                                    .child("ztriton"),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .id("home-nav-links")
+                            .flex()
+                            .flex_1()
+                            .min_w_0()
+                            .overflow_x_scroll()
+                            .items_center()
+                            .gap_1()
+                            .child(
+                                div()
+                                    .flex_none()
+                                    .px_3()
+                                    .py_1()
+                                    .rounded_md()
+                                    .bg(rgba(0xffffff1a))
+                                    .text_sm()
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(text())
+                                    .child("Home"),
+                            )
+                            .children(views.into_iter().map(|view| {
+                                let library = view.clone();
+                                div()
+                                    .id(SharedString::from(format!("nav-view-{}", view.id)))
+                                    .flex_none()
+                                    .px_3()
+                                    .py_1()
+                                    .rounded_md()
+                                    .text_sm()
+                                    .text_color(text_dim())
+                                    .cursor_pointer()
+                                    .hover(|s| s.bg(rgba(0xffffff12)).text_color(text()))
+                                    .child(view.name.clone())
+                                    .on_click(cx.listener(move |this, _, window, cx| this.open(library.clone(), window, cx)))
+                            })),
+                    ),
+            )
+            .child(
+                div()
+                    .flex()
+                    .flex_none()
+                    .items_center()
+                    .gap_2()
+                    .when(self.jf.is_some(), |d| {
+                        d.child(
+                            div()
+                                .id("search")
+                                .flex()
+                                .flex_none()
+                                .items_center()
+                                .gap_2()
+                                .px_3()
+                                .py_1()
+                                .rounded_md()
+                                .bg(rgba(0x00000052))
+                                .border_1()
+                                .border_color(rgba(0xffffff1f))
+                                .text_sm()
+                                .text_color(text_dim())
+                                .cursor_pointer()
+                                .hover(|s| s.border_color(accent()).text_color(text()))
+                                .child(magnifier_icon(14.))
+                                .child("Search library…")
+                                .child(
+                                    div()
+                                        .px_1()
+                                        .rounded(px(4.))
+                                        .bg(rgba(0xffffff14))
+                                        .text_xs()
+                                        .child("⌘F"),
+                                )
+                                .on_click(cx.listener(|this, _, window, cx| this.open_search(&OpenSearch, window, cx))),
+                        )
+                        .child(
+                            div()
+                                .id("settings")
+                                .flex()
+                                .flex_none()
+                                .items_center()
+                                .gap_1p5()
+                                .px_3()
+                                .py_1()
+                                .rounded_md()
+                                .bg(rgba(0xffffff0f))
+                                .border_1()
+                                .border_color(rgba(0xffffff1f))
+                                .text_sm()
+                                .text_color(text())
+                                .cursor_pointer()
+                                .hover(|s| s.bg(accent()).border_color(accent()).text_color(accent_text()))
+                                .child("Settings")
+                                .child(div().text_xs().opacity(0.7).child("⌘,"))
+                                .on_click(cx.listener(|this, _, window, cx| this.open_settings(&OpenSettings, window, cx))),
+                        )
+                        .child(
+                            div()
+                                .id("sign-out")
+                                .flex_none()
+                                .px_3()
+                                .py_1()
+                                .rounded_md()
+                                .bg(rgba(0xffffff0f))
+                                .border_1()
+                                .border_color(rgba(0xffffff1f))
+                                .text_sm()
+                                .text_color(text_dim())
+                                .cursor_pointer()
+                                .hover(|s| s.bg(accent()).border_color(accent()).text_color(accent_text()))
+                                .child("Sign Out")
+                                .on_click(cx.listener(|this, _, window, cx| this.sign_out(&SignOut, window, cx))),
+                        )
+                    })
+                    .child(fullscreen_button("fullscreen", self.fullscreen)),
+            )
+    }
+
+    fn render_hero(&mut self, pool: &[Item], cx: &mut Context<Self>) -> AnyElement {
+        let selected = self.hero_index.min(pool.len().saturating_sub(1));
+        let Some(item) = pool.get(selected).cloned() else {
+            return div().child(self.home_nav(cx)).into_any_element();
+        };
+        let backdrop_url = self.jf.as_ref().and_then(|jf| {
+            jf.image_url(&item, "Backdrop", 1920)
+                .or_else(|| jf.image_url(&item, "Thumb", 1920))
+                .or_else(|| jf.image_url(&item, "Primary", 1920))
+        });
+        let backdrop = self.image(backdrop_url, 1920, cx);
+        let resume_secs = self.start_position(&item);
+        let play_label = if !item.is_playable() {
+            "▶  Explore".to_string()
+        } else if resume_secs > 5.0 {
+            match item.runtime_secs() {
+                Some(runtime) if runtime > resume_secs => {
+                    format!("▶  Resume · {} left", fmt_runtime(runtime - resume_secs))
+                }
+                _ => format!("▶  Resume · {}", fmt_time(resume_secs)),
+            }
+        } else {
+            "▶  Play Now".to_string()
+        };
+
+        let kicker = match (&item.series_name, item.kind.as_str()) {
+            (Some(series), "Episode") => format!("TRITON SPOTLIGHT · {}", series.to_uppercase()),
+            _ => format!("TRITON SPOTLIGHT · {}", item.kind.to_uppercase()),
+        };
+
+        let mut badges = Vec::new();
+        if let Some(official) = &item.official_rating {
+            badges.push(official.clone());
+        }
+        if let Some(rating) = item.community_rating {
+            badges.push(format!("★ {rating:.1}"));
+        }
+        let mut details = Vec::new();
+        if let Some(year) = item.production_year {
+            details.push(year.to_string());
+        }
+        if let Some(runtime) = item.runtime_secs() {
+            details.push(fmt_runtime(runtime));
+        }
+        if !item.genres.is_empty() {
+            details.push(item.genres.iter().take(2).cloned().collect::<Vec<_>>().join(" · "));
+        }
+        let synopsis = item
+            .overview
+            .as_deref()
+            .map(|overview| truncate_chars(overview, 220))
+            .unwrap_or_default();
+
+        let item_for_play = item.clone();
+        let item_for_info = item.clone();
+
+        div()
+            .relative()
+            .w_full()
+            .min_h(px(420.))
+            .overflow_hidden()
+            .border_b_1()
+            .border_color(gold_border())
+            .flex()
+            .flex_col()
+            .justify_between()
+            .child(match backdrop {
+                Some(image) => img(image)
+                    .absolute()
+                    .inset_0()
+                    .size_full()
+                    .object_fit(ObjectFit::Cover)
+                    .into_any_element(),
+                None => div().absolute().inset_0().bg(surface()).into_any_element(),
+            })
+            .child(div().absolute().inset_0().bg(linear_gradient(
+                90.,
+                linear_color_stop(rgba(0x061417f2), 0.12),
+                linear_color_stop(rgba(0x06141733), 1.),
+            )))
+            .child(div().absolute().inset_0().bg(linear_gradient(
+                180.,
+                linear_color_stop(rgba(0x06141700), 0.42),
+                linear_color_stop(rgba(0x061417fa), 1.),
+            )))
+            .child(div().absolute().inset_0().bg(linear_gradient(
+                180.,
+                linear_color_stop(rgba(0x06141747), 0.0),
+                linear_color_stop(rgba(0x06141700), 0.42),
+            )))
+            .child(div().relative().child(self.home_nav(cx)))
+            .child(
+                div()
+                    .relative()
+                    .flex()
+                    .items_end()
+                    .justify_between()
+                    .gap_6()
+                    .px_8()
+                    .pt_12()
+                    .pb_7()
+                    .child(
+                        div()
+                            .flex()
+                            .flex_1()
+                            .min_w_0()
+                            .flex_col()
+                            .gap_3()
+                            .max_w(px(620.))
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .font_weight(FontWeight::BOLD)
+                                    .text_color(accent())
+                                    .child(kicker),
+                            )
+                            .child(
+                                div()
+                                    .font_family("Georgia")
+                                    .text_size(px(40.))
+                                    .line_height(px(44.))
+                                    .font_weight(FontWeight::BOLD)
+                                    .text_color(text())
+                                    .line_clamp(2)
+                                    .child(item.name.clone()),
+                            )
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .flex_wrap()
+                                    .gap_2()
+                                    .text_xs()
+                                    .text_color(text_dim())
+                                    .children(badges.into_iter().map(|badge| {
+                                        div()
+                                            .px_2()
+                                            .py_0p5()
+                                            .rounded(px(5.))
+                                            .bg(badge_bg())
+                                            .border_1()
+                                            .border_color(badge_border())
+                                            .font_weight(FontWeight::BOLD)
+                                            .text_color(text())
+                                            .child(badge)
+                                    }))
+                                    .when(!details.is_empty(), |d| d.child(details.join("  •  "))),
+                            )
+                            .when(!synopsis.is_empty(), |d| {
+                                d.child(
+                                    div()
+                                        .max_w(px(540.))
+                                        .text_sm()
+                                        .line_height(px(21.))
+                                        .text_color(rgba(0xfbf8efdb))
+                                        .child(synopsis),
+                                )
+                            })
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_wrap()
+                                    .items_center()
+                                    .gap_3()
+                                    .pt_1()
+                                    .child(
+                                        div()
+                                            .id("hero-play")
+                                            .px_5()
+                                            .py_2p5()
+                                            .rounded(px(9.))
+                                            .bg(accent())
+                                            .text_sm()
+                                            .font_weight(FontWeight::BOLD)
+                                            .text_color(accent_text())
+                                            .shadow_lg()
+                                            .cursor_pointer()
+                                            .hover(|s| s.opacity(0.9))
+                                            .child(play_label)
+                                            .on_click(cx.listener(move |this, _, window, cx| {
+                                                if item_for_play.is_playable() {
+                                                    let start = this.start_position(&item_for_play);
+                                                    this.play(item_for_play.clone(), start, window, cx);
+                                                } else {
+                                                    this.open(item_for_play.clone(), window, cx);
+                                                }
+                                            })),
+                                    )
+                                    .child(
+                                        div()
+                                            .id("hero-info")
+                                            .px_4()
+                                            .py_2p5()
+                                            .rounded(px(9.))
+                                            .bg(rgba(0xffffff1a))
+                                            .border_1()
+                                            .border_color(rgba(0xffffff33))
+                                            .text_sm()
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .text_color(text())
+                                            .cursor_pointer()
+                                            .hover(|s| s.bg(rgba(0xffffff2e)))
+                                            .child("ⓘ  More Info")
+                                            .on_click(cx.listener(move |this, _, window, cx| {
+                                                this.open(item_for_info.clone(), window, cx);
+                                            })),
+                                    ),
+                            ),
+                    )
+                    .when(pool.len() > 1, |d| {
+                        d.child(
+                            div().flex().flex_none().items_center().gap_0p5().children((0..pool.len()).map(|index| {
+                                let active = index == selected;
+                                div()
+                                    .id(SharedString::from(format!("hero-dot-{index}")))
+                                    .flex()
+                                    .flex_none()
+                                    .items_center()
+                                    .justify_center()
+                                    .px_1()
+                                    .py_2()
+                                    .cursor_pointer()
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        this.hero_index = index;
+                                        cx.notify();
+                                    }))
+                                    .child(
+                                        div()
+                                            .h(px(4.))
+                                            .w(px(if active { 34. } else { 22. }))
+                                            .rounded_full()
+                                            .bg(if active { accent() } else { rgba(0xffffff40).into() }),
+                                    )
+                            })),
+                        )
+                    }),
             )
             .into_any_element()
     }
@@ -724,7 +1253,7 @@ impl ZtritonApp {
             .rounded_md()
             .bg(surface_hi())
             .cursor_pointer()
-            .hover(|s| s.bg(accent()).text_color(bg()))
+            .hover(|s| s.bg(accent()).text_color(accent_text()))
             .child("‹ Back")
             .on_click(cx.listener(|this, _, window, cx| this.back(&Back, window, cx)))
     }
@@ -755,7 +1284,7 @@ impl ZtritonApp {
                         .text_sm()
                         .text_color(text())
                         .cursor_pointer()
-                        .hover(|s| s.bg(accent()).text_color(bg()))
+                        .hover(|s| s.bg(accent()).text_color(accent_text()))
                         .child(magnifier_icon(14.))
                         .child("Search")
                         .child(div().text_xs().opacity(0.7).child("⌘F"))
@@ -773,7 +1302,7 @@ impl ZtritonApp {
                         .text_sm()
                         .text_color(text_dim())
                         .cursor_pointer()
-                        .hover(|s| s.bg(accent()).text_color(bg()))
+                        .hover(|s| s.bg(accent()).text_color(accent_text()))
                         .child("Settings")
                         .on_click(cx.listener(|this, _, window, cx| this.open_settings(&OpenSettings, window, cx))),
                 )
@@ -787,12 +1316,83 @@ impl ZtritonApp {
                         .text_sm()
                         .text_color(text_dim())
                         .cursor_pointer()
-                        .hover(|s| s.bg(accent()).text_color(bg()))
+                        .hover(|s| s.bg(accent()).text_color(accent_text()))
                         .child("Sign Out")
                         .on_click(cx.listener(|this, _, window, cx| this.sign_out(&SignOut, window, cx))),
                 )
             })
             .child(fullscreen_button("fullscreen", self.fullscreen))
+    }
+
+    fn render_home_loading(&self, cx: &mut Context<Self>) -> AnyElement {
+        div()
+            .id("home-scroll")
+            .size_full()
+            .overflow_y_scroll()
+            .flex()
+            .flex_col()
+            .child(self.home_nav(cx))
+            .child(
+                div()
+                    .relative()
+                    .w_full()
+                    .min_h(px(360.))
+                    .border_b_1()
+                    .border_color(gold_border())
+                    .flex()
+                    .items_center()
+                    .px_8()
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap_3()
+                            .child(div().w(px(200.)).h(px(12.)).rounded_sm().bg(surface_hi()))
+                            .child(div().w(px(420.)).h(px(44.)).rounded_md().bg(surface_hi()))
+                            .child(div().w(px(300.)).h(px(16.)).rounded_sm().bg(surface()))
+                            .child(div().w(px(240.)).h(px(40.)).rounded(px(9.)).bg(surface_hi()))
+                            .child(div().pt_3().text_sm().text_color(text_dim()).child("Loading your library…")),
+                    ),
+            )
+            .child(
+                div()
+                    .flex()
+                    .flex_wrap()
+                    .items_center()
+                    .gap_2()
+                    .px_8()
+                    .pt_4()
+                    .pb_1()
+                    .children((0..4).map(|index| {
+                        div()
+                            .w(px(if index == 0 { 96. } else { 76. }))
+                            .h(px(26.))
+                            .rounded_full()
+                            .bg(surface_hi())
+                    })),
+            )
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap_3()
+                    .pt_6()
+                    .child(div().px_8().child(div().w(px(180.)).h(px(16.)).rounded_sm().bg(surface_hi())))
+                    .child(
+                        div().flex().gap_4().px_8().children((0..6).map(|_| {
+                            div()
+                                .flex_none()
+                                .w(px(POSTER_W))
+                                .h(px(POSTER_H))
+                                .rounded(px(8.))
+                                .bg(surface_hi())
+                                .border_1()
+                                .border_color(card_border())
+                        })),
+                    ),
+            )
+            .child(div().h(px(40.)))
+            .into_any_element()
     }
 
     fn render_home(&mut self, cx: &mut Context<Self>) -> AnyElement {
@@ -801,7 +1401,7 @@ impl ZtritonApp {
                 .flex()
                 .flex_col()
                 .child(self.header("ztriton".into(), false, true, cx))
-                .child(div().px_8().text_color(gpui::red()).child(format!("Error: {err}")))
+                .child(div().px_8().text_color(error()).child(format!("Error: {err}")))
                 .into_any_element();
         }
         if self.jf.is_none() {
@@ -814,36 +1414,113 @@ impl ZtritonApp {
                 .child(if self.generation == 0 { "Connecting to Jellyfin…" } else { "Signing out…" })
                 .into_any_element();
         }
+        if self.home_loading && self.shelves.is_empty() {
+            return self.render_home_loading(cx);
+        }
 
         let views = self.views.clone();
-        let library_tabs = div().flex().gap_3().px_8().pb_2().children(views.into_iter().map(|v| {
-            let vv = v.clone();
-            div()
-                .id(SharedString::from(format!("view-{}", v.id)))
-                .px_4()
-                .py_2()
-                .rounded_full()
-                .bg(surface_hi())
-                .text_color(text())
-                .cursor_pointer()
-                .hover(|s| s.bg(accent()).text_color(bg()))
-                .child(v.name.clone())
-                .on_click(cx.listener(move |this, _, window, cx| this.open(vv.clone(), window, cx)))
-        }));
+        let library_tabs = div()
+            .flex()
+            .flex_wrap()
+            .items_center()
+            .gap_2()
+            .px_8()
+            .pt_4()
+            .pb_1()
+            .child(
+                div()
+                    .flex_none()
+                    .px_1()
+                    .py_1p5()
+                    .text_xs()
+                    .font_weight(FontWeight::BOLD)
+                    .text_color(text_dim())
+                    .child("All Libraries"),
+            )
+            .children(views.into_iter().map(|v| {
+                let vv = v.clone();
+                div()
+                    .id(SharedString::from(format!("view-{}", v.id)))
+                    .px_3p5()
+                    .py_1p5()
+                    .rounded_full()
+                    .bg(rgba(0x0a1f23c7))
+                    .border_1()
+                    .border_color(rgba(0xffffff1f))
+                    .text_xs()
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(text_dim())
+                    .cursor_pointer()
+                    .hover(|s| s.border_color(accent()).text_color(text()))
+                    .child(v.name.clone())
+                    .on_click(cx.listener(move |this, _, window, cx| this.open(vv.clone(), window, cx)))
+            }));
+
+        let hero_pool = self.hero_pool();
+        let hero = self.render_hero(&hero_pool, cx);
 
         let shelves: Vec<(String, Vec<Item>, bool)> =
             self.shelves.iter().map(|s| (s.title.clone(), s.items.clone(), s.wide)).collect();
+        if shelves.is_empty() {
+            return div()
+                .id("home-scroll")
+                .size_full()
+                .overflow_y_scroll()
+                .flex()
+                .flex_col()
+                .child(hero)
+                .child(library_tabs)
+                .child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .items_center()
+                        .justify_center()
+                        .gap_2()
+                        .px_8()
+                        .py_16()
+                        .child(div().text_xl().font_weight(FontWeight::SEMIBOLD).text_color(text()).child("Your library is empty"))
+                        .child(
+                            div()
+                                .text_sm()
+                                .text_color(text_dim())
+                                .child("Add movies or shows to your Jellyfin server to see them here."),
+                        ),
+                )
+                .child(div().h(px(40.)))
+                .into_any_element();
+        }
         let mut col = div()
             .id("home-scroll")
             .size_full()
             .overflow_y_scroll()
             .flex()
             .flex_col()
-            .child(self.header("ztriton".into(), false, true, cx))
+            .child(hero)
             .child(library_tabs);
+        let mut ranked_shown = false;
         for (i, (title, items, wide)) in shelves.into_iter().enumerate() {
-            let cards: Vec<AnyElement> = items.iter().map(|it| self.poster_card(it, wide, cx)).collect();
-            col = col.child(shelf(("shelf", i).into(), title, cards));
+            let use_ranks = !wide && !ranked_shown;
+            if use_ranks {
+                ranked_shown = true;
+            }
+            let display_title = if use_ranks { "Top 6 in Your Vault · Gilded Picks".to_string() } else { title };
+            let cards: Vec<AnyElement> = if use_ranks {
+                items
+                    .iter()
+                    .enumerate()
+                    .map(|(index, item)| {
+                        if index < 6 {
+                            self.ranked_poster_card(index + 1, item, cx)
+                        } else {
+                            self.poster_card(item, false, cx)
+                        }
+                    })
+                    .collect()
+            } else {
+                items.iter().map(|it| self.poster_card(it, wide, cx)).collect()
+            };
+            col = col.child(shelf(("shelf", i).into(), display_title, cards));
         }
         col.child(div().h(px(40.))).into_any_element()
     }
@@ -874,7 +1551,7 @@ impl ZtritonApp {
         let input = state.input.clone();
         let filter = state.filter;
         let searching = state.searching;
-        let error = state.error.clone();
+        let error_message = state.error.clone();
         let has_query = !state.query.is_empty();
         let shown = state.results.as_ref().map(|shown| (shown.query.clone(), shown.results.clone()));
         let input_focused = input.focus_handle(cx).is_focused(window);
@@ -911,11 +1588,11 @@ impl ZtritonApp {
                         .items_center()
                         .justify_center()
                         .rounded_full()
-                        .bg(rgba(0x3a4252ff))
+                        .bg(surface_hi())
                         .text_xs()
                         .text_color(text())
                         .cursor_pointer()
-                        .hover(|s| s.bg(accent()).text_color(bg()))
+                        .hover(|s| s.bg(accent()).text_color(accent_text()))
                         .child("✕")
                         .on_click({
                             let input = input.clone();
@@ -963,8 +1640,8 @@ impl ZtritonApp {
                         .rounded_full()
                         .text_sm()
                         .cursor_pointer()
-                        .when(selected, |d| d.bg(accent()).text_color(bg()).font_weight(FontWeight::SEMIBOLD))
-                        .when(!selected, |d| d.bg(surface_hi()).text_color(text()).hover(|s| s.bg(accent()).text_color(bg())))
+                        .when(selected, |d| d.bg(accent()).text_color(accent_text()).font_weight(FontWeight::SEMIBOLD))
+                        .when(!selected, |d| d.bg(surface_hi()).text_color(text()).hover(|s| s.bg(accent()).text_color(accent_text())))
                         .child(pill.label())
                         .child(div().opacity(0.65).child(pill.count(results).to_string()))
                         .on_click(cx.listener(move |_, _, _, cx| {
@@ -988,9 +1665,9 @@ impl ZtritonApp {
             .children(status.filter(|_| has_query).map(|status| div().text_sm().text_color(text_dim()).child(status)));
 
         let message = |message: String| div().px_8().pt_6().text_color(text_dim()).child(message).into_any_element();
-        let body = match (&error, &shown) {
+        let body = match (&error_message, &shown) {
             _ if !has_query => message("Search your movies, shows and episodes".into()),
-            (Some(error), _) => div().px_8().pt_6().text_color(gpui::red()).child(format!("Error: {error}")).into_any_element(),
+            (Some(message), _) => div().px_8().pt_6().text_color(error()).child(format!("Error: {message}")).into_any_element(),
             (None, None) => div().into_any_element(),
             (None, Some((query, results))) if results.is_empty() => message(format!("No results for “{query}”")),
             (None, Some((_, results))) => {
@@ -1078,7 +1755,7 @@ impl ZtritonApp {
                 .rounded_lg()
                 .font_weight(FontWeight::SEMIBOLD)
                 .cursor_pointer()
-                .when(primary, |d| d.bg(accent()).text_color(bg()))
+                .when(primary, |d| d.bg(accent()).text_color(accent_text()))
                 .when(!primary, |d| d.bg(rgba(0xffffff26)).text_color(text()))
                 .hover(|s| s.opacity(0.85))
                 .child(label)
@@ -1094,8 +1771,8 @@ impl ZtritonApp {
             })
             .child(div().absolute().top_0().left_0().size_full().bg(linear_gradient(
                 90.,
-                linear_color_stop(rgba(0x0b0d12f5), 0.35),
-                linear_color_stop(rgba(0x0b0d1240), 1.),
+                linear_color_stop(rgba(0x061417f5), 0.35),
+                linear_color_stop(rgba(0x06141740), 1.),
             )))
             .child(
                 div()
@@ -1210,6 +1887,7 @@ impl Render for ZtritonApp {
         // Login and the connecting/signing-out placeholder render no header, so
         // they get the fullscreen control as an overlay instead.
         let needs_overlay = self.login.is_some() || (self.jf.is_none() && self.error.is_none());
+        let show_atlantis_bg = !matches!(screen, Screen::Player(_));
         div()
             .key_context("Ztriton")
             .track_focus(&self.focus)
@@ -1225,7 +1903,8 @@ impl Render for ZtritonApp {
             .text_color(text())
             .font_family(".SystemUIFont")
             .relative()
-            .child(content)
+            .when(show_atlantis_bg, |d| d.child(atlantis_background()))
+            .child(div().relative().size_full().child(content))
             .when(needs_overlay, |d| {
                 d.child(div().absolute().top_8().right_8().child(fullscreen_button("fullscreen-overlay", self.fullscreen)))
             })
@@ -1233,7 +1912,13 @@ impl Render for ZtritonApp {
 }
 
 fn section_title(title: impl Into<SharedString>) -> impl IntoElement {
-    div().px_8().text_xl().font_weight(FontWeight::SEMIBOLD).text_color(text()).child(title.into())
+    div()
+        .flex()
+        .items_center()
+        .gap_2p5()
+        .px_8()
+        .child(div().w(px(3.)).h(px(15.)).rounded_sm().bg(accent()))
+        .child(div().text_size(px(15.5)).font_weight(FontWeight::BOLD).text_color(text()).child(title.into()))
 }
 
 /// A titled, horizontally scrolling row of cards.
@@ -1245,6 +1930,16 @@ fn shelf(id: ElementId, title: impl Into<SharedString>, cards: Vec<AnyElement>) 
         .pt_6()
         .child(section_title(title))
         .child(div().id(id).overflow_x_scroll().flex().gap_4().px_8().pb_2().children(cards))
+}
+
+fn truncate_chars(text: &str, max_chars: usize) -> String {
+    let mut chars = text.chars();
+    let prefix: String = chars.by_ref().take(max_chars).collect();
+    if chars.next().is_some() {
+        format!("{}…", prefix.trim_end())
+    } else {
+        prefix
+    }
 }
 
 /// Pixel width to request for an image shown `points` wide on a 2x display.
