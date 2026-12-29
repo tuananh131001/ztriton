@@ -27,6 +27,7 @@
 # screen and kept in the macOS Keychain (service dev.ztriton.player).
 #
 # Overrides: make install APP_DIR=/Applications BIN_DIR=/usr/local/bin
+#            BLOODMPV_DIR=... BLOOD=... BLOODMPV_REPO=... BLOODMPV_REF=...
 
 APP_NAME   := ztriton
 BUNDLE_ID  := dev.ztriton.player
@@ -38,13 +39,17 @@ CONFIG_DIR ?= $(HOME)/Library/Application Support/ztriton
 
 SIGN_IDENTITY ?= $(shell security find-identity -v -p codesigning | awk -F'"' '/"Apple Development: /{print $$2; exit}')
 
-BLOODMPV_DIR ?= /Users/anhnt/Projects/bloodmpv
-BLOOD        ?= /Users/anhnt/.blood/bin/blood
+BLOODMPV_DIR  ?= $(HOME)/Projects/bloodmpv
+BLOOD         ?= $(shell command -v blood 2>/dev/null || echo "$(HOME)/.blood/bin/blood")
+BLOODMPV_REPO ?= https://github.com/tuananh131001/bloodmpv.git
+BLOODMPV_REF  ?= bddfc347f33f177b9280045c992e15232feb87c3
 
 MACOS_MIN         := 14.4
 BLOODMPV_PREFIX   := $(CURDIR)/target/bloodmpv
 BLOODMPV_BUILT    := $(BLOODMPV_PREFIX)/.built-bloodmpv
 BLOODMPV_LIB_DIR  ?= $(BLOODMPV_DIR)/target
+BLOODMPV_SOURCES  := $(shell if [ -d "$(BLOODMPV_DIR)" ]; then find "$(BLOODMPV_DIR)" \( -path '*/target' -o -path '*/.git' -o -path '*/include' \) -prune -o -type f \( -name '*.blood' -o -name '*.c' -o -name '*.h' -o -name 'MPV_VERSION' \) -print 2>/dev/null; fi)
+BLOODMPV_REV_STAMP := target/.bloodmpv-revision
 ICNS              := target/$(APP_NAME).icns
 
 TARGET_BIN := target/release/$(APP_NAME)
@@ -52,7 +57,7 @@ BUNDLE     := dist/$(APP_NAME).app
 DMG        := dist/$(APP_NAME)-$(VERSION).dmg
 DMG_STAGING := dist/dmg-staging
 
-.PHONY: all build app-binary app dmg vm-dmg install uninstall test bench check-deps clean bloodmpv-dev
+.PHONY: all build app-binary app dmg vm-dmg install uninstall test bench check-deps clean bloodmpv-dev FORCE
 
 all: build
 
@@ -63,6 +68,7 @@ check-deps:
 
 # Fast development build of libbloodmpv into the bloodmpv checkout's target.
 bloodmpv-dev:
+	@test -d "$(BLOODMPV_DIR)" || { echo "error: bloodmpv source not found at $(BLOODMPV_DIR) — set BLOODMPV_DIR"; exit 1; }
 	@test -x "$(BLOOD)" || { echo "error: blood not found at $(BLOOD)"; exit 1; }
 	@mkdir -p "$(BLOODMPV_DIR)/target" "$(BLOODMPV_DIR)/include"
 	cd "$(BLOODMPV_DIR)" && "$(BLOOD)" build --release --emit cdylib \
@@ -75,9 +81,21 @@ build: check-deps
 
 # Homebrew bottles only run on the macOS they were built for, so the bundle
 # links against a libbloodmpv built for MACOS_MIN instead.
-$(BLOODMPV_BUILT): scripts/build-bloodmpv.sh
+$(BLOODMPV_REV_STAMP): FORCE
+	@mkdir -p target
+	@{ if [ -d "$(BLOODMPV_DIR)/.git" ]; then \
+		git -C "$(BLOODMPV_DIR)" rev-parse HEAD; \
+		git -C "$(BLOODMPV_DIR)" status --porcelain; \
+		git -C "$(BLOODMPV_DIR)" diff --no-ext-diff; \
+	else \
+		echo "$(BLOODMPV_REF)"; \
+	fi; } 2>/dev/null | shasum -a 256 | awk '{ print $$1 }' > "$@.tmp"
+	@if cmp -s "$@.tmp" "$@"; then rm -f "$@.tmp"; else mv "$@.tmp" "$@"; fi
+
+$(BLOODMPV_BUILT): scripts/build-bloodmpv.sh $(BLOODMPV_SOURCES) $(BLOODMPV_REV_STAMP)
 	rm -rf "$(BLOODMPV_PREFIX)"
 	MACOS_MIN=$(MACOS_MIN) BLOODMPV_DIR="$(BLOODMPV_DIR)" BLOOD="$(BLOOD)" \
+		BLOODMPV_REPO="$(BLOODMPV_REPO)" BLOODMPV_REF="$(BLOODMPV_REF)" \
 		scripts/build-bloodmpv.sh "$(BLOODMPV_PREFIX)"
 
 app-binary: $(BLOODMPV_BUILT)
@@ -133,7 +151,9 @@ dmg: app
 	@echo "built $(DMG)"
 
 vm-dmg:
-	scripts/vm-dmg.sh
+	BLOOD="$(BLOOD)" BLOODMPV_DIR="$(BLOODMPV_DIR)" \
+		BLOODMPV_REPO="$(BLOODMPV_REPO)" BLOODMPV_REF="$(BLOODMPV_REF)" \
+		scripts/vm-dmg.sh
 
 install: app
 	@mkdir -p "$(APP_DIR)" "$(BIN_DIR)" "$(CONFIG_DIR)"

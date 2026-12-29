@@ -16,9 +16,17 @@ use parking_lot::Mutex;
 use std::io::Read;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::mpsc::{Receiver, Sender, SyncSender, channel, sync_channel};
+use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, SyncSender, channel, sync_channel};
 use std::thread::JoinHandle;
-use std::time::Instant;
+use std::time::{Duration, Instant};
+
+/// How long a UI-thread call waits for the play thread to answer.
+const COMMAND_REPLY_TIMEOUT: Duration = Duration::from_secs(5);
+/// Upper bound on a subtitle response body, matching the UI's memory budget.
+const MAX_SUBTITLE_BYTES: usize = 10 * 1024 * 1024;
+const SUBTITLE_CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
+const SUBTITLE_READ_TIMEOUT: Duration = Duration::from_secs(10);
+const SUBTITLE_REQUEST_TIMEOUT: Duration = Duration::from_secs(20);
 
 /// One display-ready frame: an IOSurface-backed NV12 (BT.601 full range)
 /// pixel buffer that GPUI's `surface()` element draws directly.
@@ -118,7 +126,9 @@ pub fn choose_subtitle(tracks: &[Track], preference: &SubtitlePreference) -> Opt
         SubtitlePreference::Off => return Some(None),
         SubtitlePreference::Track { language, title } => (language, title),
     };
-    let subs = || tracks.iter().filter(|t| t.kind == "sub");
+    // Extracted subtitles are appended after embedded ones; prefer the later
+    // tracks because embedded streams are not decoded into cues.
+    let subs = || tracks.iter().filter(|t| t.kind == "sub").rev();
     let exact = subs().find(|t| &t.language == language && &t.title == title);
     let same_language = || subs().find(|t| !language.is_empty() && &t.language == language);
     exact.or_else(same_language).map(|t| Some(t.id))
@@ -128,6 +138,18 @@ struct PendingSubtitles {
     external: Vec<ExternalSubtitle>,
     preference: Option<SubtitlePreference>,
     headers: Vec<String>,
+}
+
+struct FetchedSubtitle {
+    subtitle: ExternalSubtitle,
+    data: std::result::Result<Vec<u8>, String>,
+}
+
+/// Play-thread state that spans loop iterations.
+#[derive(Default)]
+struct PlayState {
+    at_eof: bool,
+    pending_subtitle_preference: Option<(u64, Option<SubtitlePreference>)>,
 }
 
 /// Snapshot of playback state, kept current by the play thread.
@@ -155,6 +177,12 @@ pub struct Status {
     pub height: i64,
     /// Active hardware decoder, `"no"` or empty for software decoding.
     pub hwdec: String,
+    /// Frames dropped by the video output clock.
+    pub frame_drops: i64,
+    /// Frames dropped by the decoder.
+    pub decoder_drops: i64,
+    /// Failure from the most recent load, cleared when a new load starts.
+    pub error: Option<String>,
 }
 
 /// Options fixed when a [`Player`] is created.
@@ -193,6 +221,8 @@ struct Shared {
     tracks: Mutex<Vec<Track>>,
     /// Applied by the play thread on the next `file_loaded`.
     pending_subtitles: Mutex<Option<PendingSubtitles>>,
+    /// Incremented for every load so stale subtitle fetches are discarded.
+    load_generation: AtomicU64,
     stop: AtomicBool,
     on_frame: Mutex<Option<FrameCallback>>,
     events: Mutex<Vec<String>>,
@@ -210,6 +240,7 @@ impl Shared {
 
 enum Command {
     Load {
+        generation: u64,
         url: String,
         start_secs: f64,
         headers: Vec<String>,
@@ -232,6 +263,10 @@ enum Command {
         name: String,
         reply: SyncSender<String>,
     },
+    SubtitleBatchFetched {
+        generation: u64,
+        fetched: Vec<FetchedSubtitle>,
+    },
 }
 
 /// A bloodmpv player instance with its play thread.
@@ -252,32 +287,41 @@ impl std::fmt::Debug for Player {
 
 /// Raw client API version of the *loaded* `libbloodmpv` dylib.
 pub fn client_api_version() -> (u64, u64) {
-    sys::blood_thread_enter();
+    let _thread = match BloodThread::enter() {
+        Ok(thread) => thread,
+        Err(error) => {
+            log::warn!("bloodmpv runtime unavailable: {error:#}");
+            return (0, 0);
+        }
+    };
     let version = sys::bloodmpv_api_version();
-    sys::blood_thread_leave();
     (version >> 16, version & 0xffff)
 }
 
 fn version_string() -> String {
-    sys::blood_thread_enter();
+    let _thread = match BloodThread::enter() {
+        Ok(thread) => thread,
+        Err(error) => {
+            log::warn!("bloodmpv runtime unavailable: {error:#}");
+            return String::new();
+        }
+    };
     let mut buffer = vec![0u8; 256];
-    let mut length = sys::bloodmpv_version_string(buffer.as_mut_ptr(), buffer.len());
+    let mut length = sys::bloodmpv_version_string(&mut buffer);
     if length > buffer.len() {
         let target = length.min(64 * 1024);
         buffer.resize(target, 0);
-        length = sys::bloodmpv_version_string(buffer.as_mut_ptr(), buffer.len());
+        length = sys::bloodmpv_version_string(&mut buffer);
     }
-    sys::blood_thread_leave();
     let take = length.min(buffer.len());
     c_field_string(&buffer[..take])
 }
 
 fn create_handle(options: &PlayerOptions) -> Result<u64> {
-    sys::blood_thread_enter();
+    let _thread = BloodThread::enter()?;
     let handle = sys::bloodmpv_create(options.no_audio, options.muted, options.volume);
-    let trap = if handle == 0 { sys::blood_last_trap_code() } else { 0 };
-    sys::blood_thread_leave();
     if handle == 0 {
+        let trap = sys::blood_last_trap_code();
         bail!("bloodmpv_create failed (trap code {trap})");
     }
     Ok(handle)
@@ -287,9 +331,10 @@ fn destroy_handle(handle: u64) {
     if handle == 0 {
         return;
     }
-    sys::blood_thread_enter();
-    sys::bloodmpv_destroy(handle);
-    sys::blood_thread_leave();
+    match BloodThread::enter() {
+        Ok(_thread) => sys::bloodmpv_destroy(handle),
+        Err(error) => log::error!("bloodmpv destroy skipped: {error:#}"),
+    }
 }
 
 impl Player {
@@ -313,6 +358,7 @@ impl Player {
             status: Mutex::new(Status::default()),
             tracks: Mutex::new(Vec::new()),
             pending_subtitles: Mutex::new(None),
+            load_generation: AtomicU64::new(0),
             stop: AtomicBool::new(false),
             on_frame: Mutex::new(None),
             events: Mutex::new(Vec::new()),
@@ -326,9 +372,10 @@ impl Player {
         let (commands, command_receiver) = channel();
         let thread = {
             let shared = shared.clone();
+            let command_sender = commands.clone();
             std::thread::Builder::new()
                 .name("bloodmpv-play".into())
-                .spawn(move || play_loop(handle, shared, command_receiver))
+                .spawn(move || play_loop(handle, shared, command_receiver, command_sender))
         };
         let play_thread = match thread {
             Ok(thread) => thread,
@@ -369,9 +416,8 @@ impl Player {
         external: Vec<ExternalSubtitle>,
         preference: Option<SubtitlePreference>,
     ) -> Result<()> {
-        if headers.iter().any(|header| header.contains(',')) {
-            bail!("HTTP header values must not contain ','");
-        }
+        drop(format_http_headers(headers)?);
+        let generation = self.shared.load_generation.fetch_add(1, Ordering::AcqRel) + 1;
         *self.shared.pending_subtitles.lock() = Some(PendingSubtitles {
             external,
             preference,
@@ -380,17 +426,41 @@ impl Player {
         self.shared
             .frames_before_current_file
             .store(u64::MAX, Ordering::Release);
-        let (reply, response) = sync_channel(1);
-        self.send_command(Command::Load {
-            url: url.to_string(),
-            start_secs,
-            headers: headers.to_vec(),
-            reply,
-        })?;
-        response
-            .recv()
-            .map_err(|_| anyhow!("bloodmpv play thread stopped"))??;
-        Ok(())
+        {
+            let mut status = self.shared.status.lock();
+            status.error = None;
+            status.buffering = false;
+            status.eof = false;
+        }
+        let result = (|| -> Result<()> {
+            let (reply, response) = sync_channel(1);
+            if let Err(error) = self.send_command(Command::Load {
+                generation,
+                url: url.to_string(),
+                start_secs,
+                headers: headers.to_vec(),
+                reply,
+            }) {
+                bail!("{error:#}");
+            }
+            receive_reply(response, "load")??;
+            Ok(())
+        })();
+        if result.is_err()
+            && self
+                .shared
+                .load_generation
+                .compare_exchange(
+                    generation,
+                    generation + 1,
+                    Ordering::AcqRel,
+                    Ordering::Acquire,
+                )
+                .is_ok()
+        {
+            *self.shared.pending_subtitles.lock() = None;
+        }
+        result
     }
 
     fn send_command(&self, command: Command) -> Result<()> {
@@ -436,9 +506,12 @@ impl Player {
     /// buffering is visible while the play thread is blocked on a slow read.
     pub fn status(&self) -> Status {
         let mut raw = sys::BloodMpvStatus::default();
-        let rc = {
-            let _thread = BloodThread::enter();
-            sys::bloodmpv_get_status(self.handle, &mut raw)
+        let rc = match BloodThread::enter() {
+            Ok(_thread) => sys::bloodmpv_get_status(self.handle, &mut raw),
+            Err(error) => {
+                log::warn!("bloodmpv status unavailable: {error:#}");
+                return self.shared.status.lock().clone();
+            }
         };
         if rc != 0 {
             return self.shared.status.lock().clone();
@@ -460,7 +533,7 @@ impl Player {
         {
             return String::new();
         }
-        let value = response.recv().unwrap_or_default();
+        let value = receive_reply(response, "property").unwrap_or_default();
         if value.is_empty() && name == "mpv-version" {
             self.shared.version.clone()
         } else {
@@ -520,9 +593,7 @@ impl Player {
             id: id.unwrap_or(-1),
             reply,
         })?;
-        response
-            .recv()
-            .map_err(|_| anyhow!("bloodmpv play thread stopped"))??;
+        receive_reply(response, "select subtitle")??;
         Ok(())
     }
 
@@ -549,12 +620,29 @@ impl Player {
     /// Stop playback and unload the file.
     pub fn stop(&self) {
         self.post(Command::Stop);
+        self.abort_io();
+    }
+
+    /// Abort a blocking open/read on the play thread so commands (especially
+    /// stop and drop) do not wait for a stalled network operation.
+    fn abort_io(&self) {
+        match BloodThread::enter() {
+            Ok(_thread) => {
+                let rc = sys::bloodmpv_stop(self.handle);
+                if rc != 0 {
+                    log::warn!("bloodmpv_stop abort failed ({rc})");
+                }
+            }
+            Err(error) => log::warn!("bloodmpv abort skipped: {error:#}"),
+        }
     }
 }
 
 impl Drop for Player {
     fn drop(&mut self) {
         self.shared.stop.store(true, Ordering::SeqCst);
+        let _ = self.shared.load_generation.fetch_add(1, Ordering::AcqRel);
+        self.abort_io();
         if let Some(thread) = self.play_thread.take()
             && thread.join().is_err()
         {
@@ -564,12 +652,30 @@ impl Drop for Player {
     }
 }
 
+fn receive_reply<T>(response: Receiver<T>, operation: &str) -> Result<T> {
+    match response.recv_timeout(COMMAND_REPLY_TIMEOUT) {
+        Ok(value) => Ok(value),
+        Err(RecvTimeoutError::Timeout) => {
+            bail!("bloodmpv play thread timed out while trying to {operation}")
+        }
+        Err(RecvTimeoutError::Disconnected) => bail!("bloodmpv play thread stopped"),
+    }
+}
+
 struct BloodThread;
 
 impl BloodThread {
-    fn enter() -> Self {
-        sys::blood_thread_enter();
-        Self
+    fn enter() -> Result<Self> {
+        let rc = sys::blood_thread_enter();
+        if rc != 0 {
+            let trap = sys::blood_last_trap_code();
+            bail!("blood_thread_enter failed (rc {rc}, trap code {trap})");
+        }
+        let trap = sys::blood_last_trap_code();
+        if trap != 0 {
+            bail!("blood_thread_enter refused (trap code {trap})");
+        }
+        Ok(Self)
     }
 }
 
@@ -579,108 +685,208 @@ impl Drop for BloodThread {
     }
 }
 
-fn play_loop(handle: u64, shared: Arc<Shared>, commands: Receiver<Command>) {
-    let _thread = BloodThread::enter();
+fn play_loop(
+    handle: u64,
+    shared: Arc<Shared>,
+    commands: Receiver<Command>,
+    command_sender: Sender<Command>,
+) {
+    let _thread = match BloodThread::enter() {
+        Ok(thread) => thread,
+        Err(error) => {
+            let message = format!("bloodmpv runtime unavailable: {error:#}");
+            shared.log_event(message.clone());
+            shared.status.lock().error = Some(message);
+            return;
+        }
+    };
     let mut pool = Nv12Pool::new();
     let mut errors = ErrorOnce::default();
-    let mut at_eof = false;
+    let mut state = PlayState::default();
+    let mut last_drop_poll = Instant::now();
     while !shared.stop.load(Ordering::SeqCst) {
-        process_commands(handle, &shared, &commands, &mut at_eof);
+        if state.at_eof {
+            // Park on the command channel so an ended file costs no CPU.
+            match commands.recv_timeout(Duration::from_millis(50)) {
+                Ok(command) => handle_command(handle, &shared, command, &mut state),
+                Err(RecvTimeoutError::Timeout) => {}
+                Err(RecvTimeoutError::Disconnected) => break,
+            }
+            continue;
+        }
+        process_commands(handle, &shared, &commands, &mut state);
         if shared.stop.load(Ordering::SeqCst) {
             break;
         }
         update_status(handle, &shared);
-        refresh_tracks(handle, &shared);
+        if last_drop_poll.elapsed() >= Duration::from_millis(250) {
+            last_drop_poll = Instant::now();
+            poll_drop_counts(handle, &shared);
+        }
         let code = sys::bloodmpv_step(handle, 16);
         match code {
             0 => {}
             1 => handle_frame(handle, &shared, &mut pool, &mut errors),
             2 => {
-                at_eof = false;
-                handle_file_loaded(handle, &shared);
+                state.at_eof = false;
+                handle_file_loaded(handle, &shared, &command_sender, &mut state);
             }
             3 => {
-                if !at_eof {
-                    at_eof = true;
+                if !state.at_eof {
+                    state.at_eof = true;
+                    update_status(handle, &shared);
                     shared.log_event("eof".into());
                 }
             }
             -1 => {
                 let trap = sys::blood_last_trap_code();
-                shared.log_event(format!("bloodmpv step error/quit (trap code {trap})"));
-                break;
+                let message = if trap != 0 {
+                    format!("failed to open stream (trap code {trap})")
+                } else {
+                    "failed to open stream".to_string()
+                };
+                *shared.pending_subtitles.lock() = None;
+                state.pending_subtitle_preference = None;
+                state.at_eof = false;
+                set_load_error(&shared, &message);
+                shared.log_event(format!("load failed: {message}"));
+                // A failed handle can report -1 repeatedly; avoid a hot loop while
+                // keeping the thread alive for subsequent load/retry commands.
+                std::thread::sleep(Duration::from_millis(16));
             }
             other => errors.report(&shared, format!("unexpected bloodmpv_step result {other}")),
         }
     }
 }
 
-fn process_commands(handle: u64, shared: &Shared, commands: &Receiver<Command>, at_eof: &mut bool) {
+fn set_load_error(shared: &Shared, message: &str) {
+    let mut status = shared.status.lock();
+    status.error = Some(message.to_string());
+    status.buffering = false;
+    status.eof = false;
+}
+
+fn format_http_headers(headers: &[String]) -> Result<String> {
+    let mut formatted = String::new();
+    for header in headers {
+        if header.contains('\r') || header.contains('\n') {
+            bail!("HTTP header must not contain CR or LF characters");
+        }
+        formatted.push_str(header);
+        formatted.push_str("\r\n");
+    }
+    Ok(formatted)
+}
+
+fn poll_drop_counts(handle: u64, shared: &Shared) {
+    let frame_drops = get_property_string(handle, "frame-drop-count")
+        .parse::<i64>()
+        .unwrap_or(0);
+    let decoder_drops = get_property_string(handle, "decoder-frame-drop-count")
+        .parse::<i64>()
+        .unwrap_or(0);
+    let mut status = shared.status.lock();
+    status.frame_drops = frame_drops;
+    status.decoder_drops = decoder_drops;
+}
+
+fn process_commands(
+    handle: u64,
+    shared: &Shared,
+    commands: &Receiver<Command>,
+    state: &mut PlayState,
+) {
     for command in commands.try_iter() {
-        match command {
-            Command::Load {
-                url,
-                start_secs,
-                headers,
-                reply,
-            } => {
-                *at_eof = false;
-                let result = execute_load(handle, shared, &url, start_secs, &headers);
-                let _ = reply.send(result);
-            }
-            Command::Stop => {
-                *at_eof = false;
-                let rc = sys::bloodmpv_stop(handle);
-                if rc != 0 {
-                    shared.log_event(format!("stop failed ({rc})"));
+        handle_command(handle, shared, command, state);
+    }
+}
+
+fn handle_command(handle: u64, shared: &Shared, command: Command, state: &mut PlayState) {
+    match command {
+        Command::Load {
+            generation,
+            url,
+            start_secs,
+            headers,
+            reply,
+        } => {
+            if generation != shared.load_generation.load(Ordering::Acquire) {
+                let result = Err(anyhow!("load superseded"));
+                if let Err(error) = reply.send(result) {
+                    shared.log_event(format!("load reply dropped: {error}"));
                 }
+                return;
             }
-            Command::SetPaused(paused) => {
-                let rc = sys::bloodmpv_set_paused(handle, paused);
-                if rc != 0 {
-                    shared.log_event(format!("set pause failed ({rc})"));
-                }
-            }
-            Command::Seek { value, mode } => {
-                *at_eof = false;
-                let rc = sys::bloodmpv_seek(handle, value, mode);
-                if rc != 0 {
-                    shared.log_event(format!("seek failed ({rc})"));
-                }
-            }
-            Command::SetVolume(volume) => {
-                let rc = sys::bloodmpv_set_volume(handle, volume);
-                if rc != 0 {
-                    shared.log_event(format!("set volume failed ({rc})"));
-                }
-            }
-            Command::Cycle(prop) => {
-                let rc = sys::bloodmpv_cycle(handle, prop.as_ptr(), prop.len());
-                if rc != 0 {
-                    shared.log_event(format!("cycle {prop} failed ({rc})"));
-                }
-                refresh_tracks(handle, shared);
-            }
-            Command::SelectTrack { kind, id, reply } => {
-                let rc = sys::bloodmpv_select_track(handle, kind, id);
-                let result = if rc == 0 {
-                    refresh_tracks(handle, shared);
-                    Ok(())
-                } else {
-                    Err(anyhow!("select track failed ({rc})"))
-                };
-                let _ = reply.send(result);
-            }
-            Command::GetProperty { name, reply } => {
-                let value = get_property_string(handle, &name);
-                let value = if value.is_empty() && name == "mpv-version" {
-                    shared.version.clone()
-                } else {
-                    value
-                };
-                let _ = reply.send(value);
+            state.at_eof = false;
+            state.pending_subtitle_preference = None;
+            shared.status.lock().error = None;
+            let result = execute_load(handle, shared, &url, start_secs, &headers);
+            if let Err(error) = reply.send(result) {
+                shared.log_event(format!("load reply dropped: {error}"));
             }
         }
+        Command::Stop => {
+            state.at_eof = false;
+            state.pending_subtitle_preference = None;
+            let rc = sys::bloodmpv_stop(handle);
+            if rc != 0 {
+                shared.log_event(format!("stop failed ({rc})"));
+            }
+        }
+        Command::SetPaused(paused) => {
+            let rc = sys::bloodmpv_set_paused(handle, paused);
+            if rc != 0 {
+                shared.log_event(format!("set pause failed ({rc})"));
+            }
+        }
+        Command::Seek { value, mode } => {
+            state.at_eof = false;
+            let rc = sys::bloodmpv_seek(handle, value, mode);
+            if rc != 0 {
+                shared.log_event(format!("seek failed ({rc})"));
+            }
+        }
+        Command::SetVolume(volume) => {
+            let rc = sys::bloodmpv_set_volume(handle, volume);
+            if rc != 0 {
+                shared.log_event(format!("set volume failed ({rc})"));
+            }
+        }
+        Command::Cycle(prop) => {
+            let rc = sys::bloodmpv_cycle(handle, prop.as_bytes());
+            if rc != 0 {
+                shared.log_event(format!("cycle {prop} failed ({rc})"));
+            }
+            refresh_tracks(handle, shared);
+        }
+        Command::SelectTrack { kind, id, reply } => {
+            state.pending_subtitle_preference = None;
+            let rc = sys::bloodmpv_select_track(handle, kind, id);
+            let result = if rc == 0 {
+                refresh_tracks(handle, shared);
+                Ok(())
+            } else {
+                Err(anyhow!("select track failed ({rc})"))
+            };
+            if let Err(error) = reply.send(result) {
+                shared.log_event(format!("select track reply dropped: {error}"));
+            }
+        }
+        Command::GetProperty { name, reply } => {
+            let value = get_property_string(handle, &name);
+            let value = if value.is_empty() && name == "mpv-version" {
+                shared.version.clone()
+            } else {
+                value
+            };
+            if let Err(error) = reply.send(value) {
+                shared.log_event(format!("property reply dropped: {error}"));
+            }
+        }
+        Command::SubtitleBatchFetched {
+            generation,
+            fetched,
+        } => apply_fetched_subtitles(handle, shared, state, generation, fetched),
     }
 }
 
@@ -691,17 +897,26 @@ fn execute_load(
     start_secs: f64,
     headers: &[String],
 ) -> Result<()> {
-    let header_fields = headers.join(",");
-    let rc = sys::bloodmpv_load(
-        handle,
-        url.as_ptr(),
-        url.len(),
-        start_secs,
-        header_fields.as_ptr(),
-        header_fields.len(),
-    );
+    let header_fields = match format_http_headers(headers) {
+        Ok(fields) => fields,
+        Err(error) => {
+            *shared.pending_subtitles.lock() = None;
+            set_load_error(shared, &format!("{error:#}"));
+            return Err(error);
+        }
+    };
+    let rc = sys::bloodmpv_load(handle, url.as_bytes(), start_secs, header_fields.as_bytes());
     if rc != 0 {
-        bail!("bloodmpv_load failed ({rc})");
+        let trap = sys::blood_last_trap_code();
+        let message = if trap != 0 {
+            format!("bloodmpv_load failed ({rc}, trap code {trap})")
+        } else {
+            format!("bloodmpv_load failed ({rc})")
+        };
+        *shared.pending_subtitles.lock() = None;
+        set_load_error(shared, &message);
+        shared.log_event(message.clone());
+        bail!("{message}");
     }
     shared.log_event("start-file".into());
     let pause_rc = sys::bloodmpv_set_paused(handle, false);
@@ -735,23 +950,11 @@ fn apply_status(status: &mut Status, raw: &sys::BloodMpvStatus) {
 
 fn get_property_string(handle: u64, name: &str) -> String {
     let mut buffer = vec![0u8; 8192];
-    let length = sys::bloodmpv_get_property_string(
-        handle,
-        name.as_ptr(),
-        name.len(),
-        buffer.as_mut_ptr(),
-        buffer.len(),
-    );
+    let length = sys::bloodmpv_get_property_string(handle, name.as_bytes(), &mut buffer);
     if length > buffer.len() {
         let target = length.min(1024 * 1024);
         buffer.resize(target, 0);
-        let length = sys::bloodmpv_get_property_string(
-            handle,
-            name.as_ptr(),
-            name.len(),
-            buffer.as_mut_ptr(),
-            buffer.len(),
-        );
+        let length = sys::bloodmpv_get_property_string(handle, name.as_bytes(), &mut buffer);
         let take = length.min(buffer.len());
         return c_field_string(&buffer[..take]);
     }
@@ -809,7 +1012,12 @@ fn refresh_tracks(handle: u64, shared: &Shared) {
     *shared.tracks.lock() = read_tracks(handle);
 }
 
-fn handle_file_loaded(handle: u64, shared: &Shared) {
+fn handle_file_loaded(
+    handle: u64,
+    shared: &Arc<Shared>,
+    command_sender: &Sender<Command>,
+    state: &mut PlayState,
+) {
     update_status(handle, shared);
     let codec = get_property_string(handle, "video-codec");
     let hwdec = get_property_string(handle, "hwdec-current");
@@ -817,6 +1025,7 @@ fn handle_file_loaded(handle: u64, shared: &Shared) {
         let mut status = shared.status.lock();
         status.video_codec = codec.clone();
         status.hwdec = hwdec.clone();
+        status.error = None;
         (status.width, status.height, status.duration)
     };
     shared.log_event(format!(
@@ -826,52 +1035,143 @@ fn handle_file_loaded(handle: u64, shared: &Shared) {
     shared
         .frames_before_current_file
         .store(frames, Ordering::Release);
-    apply_pending_subtitles(handle, shared);
+    apply_pending_subtitles(handle, shared, command_sender, state);
     refresh_tracks(handle, shared);
 }
 
-fn apply_pending_subtitles(handle: u64, shared: &Shared) {
+fn apply_pending_subtitles(
+    handle: u64,
+    shared: &Arc<Shared>,
+    command_sender: &Sender<Command>,
+    state: &mut PlayState,
+) {
     let Some(pending) = shared.pending_subtitles.lock().take() else {
         return;
     };
-    for subtitle in &pending.external {
-        match fetch_subtitle(subtitle, &pending.headers) {
-            Ok(data) => {
-                let format = subtitle_format(&subtitle.url);
-                let id = sys::bloodmpv_add_subtitle_data(
-                    handle,
-                    data.as_ptr(),
-                    data.len(),
-                    format.as_ptr(),
-                    format.len(),
-                    subtitle.title.as_ptr(),
-                    subtitle.title.len(),
-                    subtitle.language.as_ptr(),
-                    subtitle.language.len(),
-                );
-                if id >= 0 {
-                    shared.log_event(format!("sub-add: {} (track {id})", subtitle.title));
-                } else {
-                    shared.log_event(format!("sub-add {} failed ({id})", subtitle.title));
+    let generation = shared.load_generation.load(Ordering::Acquire);
+    state.pending_subtitle_preference = Some((generation, pending.preference.clone()));
+    if pending.external.is_empty() {
+        if let Some(preference) = &pending.preference {
+            apply_subtitle_preference(handle, shared, preference);
+        }
+        state.pending_subtitle_preference = None;
+        *shared.tracks.lock() = read_tracks(handle);
+        return;
+    }
+    let worker_shared = shared.clone();
+    let worker_sender = command_sender.clone();
+    let worker_generation = generation;
+    let worker_subtitles = pending.external;
+    let worker_headers = pending.headers;
+    let spawn = std::thread::Builder::new()
+        .name("bloodmpv-subtitle".into())
+        .spawn(move || {
+            let agent = subtitle_agent();
+            let cancelled = || subtitle_cancelled(&worker_shared, worker_generation);
+            let mut fetched = Vec::with_capacity(worker_subtitles.len());
+            for subtitle in worker_subtitles {
+                if cancelled() {
+                    return;
                 }
+                let data = fetch_subtitle(&agent, &subtitle, &worker_headers, &cancelled)
+                    .map_err(|error| format!("{error:#}"));
+                fetched.push(FetchedSubtitle { subtitle, data });
             }
-            Err(error) => shared.log_event(format!("sub-add {} failed: {error:#}", subtitle.title)),
+            if cancelled() {
+                return;
+            }
+            if let Err(error) = worker_sender.send(Command::SubtitleBatchFetched {
+                generation: worker_generation,
+                fetched,
+            }) {
+                worker_shared.log_event(format!("subtitle result dropped: {error}"));
+            }
+        });
+    if let Err(error) = spawn {
+        shared.log_event(format!("subtitle fetch worker failed to start: {error}"));
+        if let Some((_, Some(preference))) = state.pending_subtitle_preference.take() {
+            apply_subtitle_preference(handle, shared, &preference);
         }
     }
-    let tracks = read_tracks(handle);
-    if let Some(preference) = &pending.preference
-        && let Some(choice) = choose_subtitle(&tracks, preference)
+}
+
+fn subtitle_cancelled(shared: &Shared, generation: u64) -> bool {
+    shared.stop.load(Ordering::SeqCst)
+        || shared.load_generation.load(Ordering::Acquire) != generation
+}
+
+fn apply_fetched_subtitles(
+    handle: u64,
+    shared: &Shared,
+    state: &mut PlayState,
+    generation: u64,
+    fetched: Vec<FetchedSubtitle>,
+) {
+    if generation != shared.load_generation.load(Ordering::Acquire)
+        || shared.stop.load(Ordering::SeqCst)
     {
+        return;
+    }
+    for item in fetched {
+        match item.data {
+            Ok(data) => {
+                let format = subtitle_format(&item.subtitle.url);
+                let id = sys::bloodmpv_add_subtitle_data(
+                    handle,
+                    &data,
+                    format.as_bytes(),
+                    item.subtitle.title.as_bytes(),
+                    item.subtitle.language.as_bytes(),
+                );
+                if id >= 0 {
+                    shared.log_event(format!("sub-add: {} (track {id})", item.subtitle.title));
+                } else {
+                    shared.log_event(format!("sub-add {} failed ({id})", item.subtitle.title));
+                }
+            }
+            Err(error) => {
+                shared.log_event(format!("sub-add {} failed: {error}", item.subtitle.title));
+            }
+        }
+    }
+    refresh_tracks(handle, shared);
+    if let Some((pending_generation, Some(preference))) = state.pending_subtitle_preference.take()
+        && pending_generation == generation
+    {
+        apply_subtitle_preference(handle, shared, &preference);
+    }
+    *shared.tracks.lock() = read_tracks(handle);
+}
+
+fn apply_subtitle_preference(handle: u64, shared: &Shared, preference: &SubtitlePreference) {
+    let tracks = read_tracks(handle);
+    if let Some(choice) = choose_subtitle(&tracks, preference) {
         let rc = sys::bloodmpv_select_track(handle, 2, choice.unwrap_or(-1));
         if rc != 0 {
             shared.log_event(format!("restoring subtitle preference failed ({rc})"));
         }
     }
-    *shared.tracks.lock() = read_tracks(handle);
 }
 
-fn fetch_subtitle(subtitle: &ExternalSubtitle, headers: &[String]) -> Result<Vec<u8>> {
-    let mut request = ureq::get(&subtitle.url);
+fn subtitle_agent() -> ureq::Agent {
+    ureq::AgentBuilder::new()
+        .timeout_connect(SUBTITLE_CONNECT_TIMEOUT)
+        .timeout_read(SUBTITLE_READ_TIMEOUT)
+        .timeout_write(SUBTITLE_CONNECT_TIMEOUT)
+        .timeout(SUBTITLE_REQUEST_TIMEOUT)
+        .build()
+}
+
+fn fetch_subtitle(
+    agent: &ureq::Agent,
+    subtitle: &ExternalSubtitle,
+    headers: &[String],
+    cancelled: &impl Fn() -> bool,
+) -> Result<Vec<u8>> {
+    if cancelled() {
+        bail!("cancelled");
+    }
+    let mut request = agent.get(&subtitle.url);
     for header in headers {
         if let Some((name, value)) = header.split_once(':') {
             request = request.set(name.trim(), value.trim());
@@ -880,9 +1180,30 @@ fn fetch_subtitle(subtitle: &ExternalSubtitle, headers: &[String]) -> Result<Vec
     let response = request
         .call()
         .map_err(|error| anyhow!("fetch {}: {error}", subtitle.title))?;
-    let mut data = Vec::new();
     let mut reader = response.into_reader();
-    let _bytes = reader.read_to_end(&mut data)?;
+    let mut data = Vec::new();
+    let mut chunk = [0u8; 16 * 1024];
+    loop {
+        if cancelled() {
+            bail!("cancelled");
+        }
+        let read = reader
+            .read(&mut chunk)
+            .map_err(|error| anyhow!("fetch {}: {error}", subtitle.title))?;
+        if read == 0 {
+            break;
+        }
+        if data.len().saturating_add(read) > MAX_SUBTITLE_BYTES {
+            bail!(
+                "subtitle {} exceeds {MAX_SUBTITLE_BYTES} bytes",
+                subtitle.title
+            );
+        }
+        data.extend_from_slice(&chunk[..read]);
+    }
+    if cancelled() {
+        bail!("cancelled");
+    }
     if data.is_empty() {
         bail!("empty subtitle response");
     }
@@ -1110,23 +1431,6 @@ impl VideoFrame {
 }
 
 #[cfg(test)]
-fn render_size(display_width: u32, display_height: u32) -> (u32, u32) {
-    const MAX_W: u32 = 1920;
-    const MAX_H: u32 = 1080;
-    let (width, height) = (u64::from(display_width), u64::from(display_height));
-    let (max_width, max_height) = (u64::from(MAX_W), u64::from(MAX_H));
-    let (width, height) = if width <= max_width && height <= max_height {
-        (width, height)
-    } else if width * max_height >= height * max_width {
-        (max_width, height * max_width / width.max(1))
-    } else {
-        (width * max_height / height.max(1), max_height)
-    };
-    let even = |value: u64, max: u32| u32::try_from(value).unwrap_or(max).max(2) & !1;
-    (even(width, MAX_W), even(height, MAX_H))
-}
-
-#[cfg(test)]
 mod tests {
     use super::*;
 
@@ -1187,13 +1491,53 @@ mod tests {
         );
     }
     #[test]
-    fn render_size_fits_1080p_and_stays_even() {
-        assert_eq!(render_size(1920, 1080), (1920, 1080));
-        assert_eq!(render_size(1280, 720), (1280, 720));
-        assert_eq!(render_size(3840, 2160), (1920, 1080));
-        assert_eq!(render_size(3840, 1600), (1920, 800));
-        assert_eq!(render_size(1440, 2160), (720, 1080));
-        assert_eq!(render_size(721, 481), (720, 480));
-        assert_eq!(render_size(1, 1), (2, 2));
+    fn http_headers_are_crlf_terminated_without_embedded_line_breaks() {
+        let headers = vec![
+            "Authorization: MediaBrowser Client=\"ztriton\"".to_string(),
+            "X-Test: one,two".to_string(),
+        ];
+        assert_eq!(
+            format_http_headers(&headers).expect("valid headers"),
+            "Authorization: MediaBrowser Client=\"ztriton\"\r\nX-Test: one,two\r\n"
+        );
+        assert_eq!(format_http_headers(&[]).expect("empty headers"), "");
+        assert!(format_http_headers(&["X-Test: one\r\nInjected: two".into()]).is_err());
+        assert!(format_http_headers(&["X-Test: one\nInjected: two".into()]).is_err());
+        assert!(format_http_headers(&["X-Test: one\rInjected: two".into()]).is_err());
+    }
+
+    #[test]
+    fn failed_load_keeps_play_thread_alive_for_retries() -> Result<()> {
+        let player = Player::new(PlayerOptions {
+            no_audio: true,
+            ..Default::default()
+        })?;
+        player.load("file:///nonexistent/ztriton-load-failure.mp4", 0.0, &[])?;
+        let wait_for_failures = |expected: usize| -> bool {
+            let started = Instant::now();
+            while started.elapsed() < Duration::from_secs(10) {
+                let failures = player
+                    .events()
+                    .iter()
+                    .filter(|event| event.contains("load failed"))
+                    .count();
+                if failures >= expected {
+                    return true;
+                }
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            false
+        };
+        assert!(wait_for_failures(1), "first failed load was not reported: {:?}", player.events());
+        assert!(player.status().error.is_some());
+        // The thread must still answer commands and accept another load.
+        assert!(!player.property_string("mpv-version").is_empty());
+        player.load("file:///nonexistent/ztriton-load-failure-2.mp4", 0.0, &[])?;
+        assert!(wait_for_failures(2), "retry failed load was not reported: {:?}", player.events());
+        assert!(player.status().error.is_some());
+        let drop_started = Instant::now();
+        drop(player);
+        assert!(drop_started.elapsed() < Duration::from_secs(2), "drop blocked on the play thread");
+        Ok(())
     }
 }

@@ -97,8 +97,12 @@ impl Default for BloodMpvFrameView {
 }
 
 /// Attach the current thread to the Blood runtime.
-pub fn blood_thread_enter() {
-    // SAFETY: no arguments; must be paired with `blood_thread_leave` on the same thread.
+///
+/// Returns `0` when the thread was registered; a non-zero return or a non-zero
+/// [`blood_last_trap_code`] means registration was refused and must not be
+/// paired with [`blood_thread_leave`].
+pub fn blood_thread_enter() -> i32 {
+    // SAFETY: no arguments; the caller pairs a successful call with `blood_thread_leave`.
     unsafe { raw::blood_thread_enter() }
 }
 
@@ -121,9 +125,9 @@ pub fn bloodmpv_api_version() -> u64 {
 }
 
 /// Write the version string into `buf` and return the number of bytes needed.
-pub fn bloodmpv_version_string(buf: *mut u8, len: usize) -> usize {
-    // SAFETY: caller provides a valid writable buffer of `len` bytes.
-    unsafe { raw::bloodmpv_version_string(buf, len) }
+pub fn bloodmpv_version_string(buf: &mut [u8]) -> usize {
+    // SAFETY: the slice pointer and length describe a valid writable buffer.
+    unsafe { raw::bloodmpv_version_string(buf.as_mut_ptr(), buf.len()) }
 }
 
 /// Create a new player instance and return its handle (`0` on failure).
@@ -139,23 +143,16 @@ pub fn bloodmpv_destroy(handle: u64) {
 }
 
 /// Load a media URL with optional start time and HTTP headers.
-pub fn bloodmpv_load(
-    handle: u64,
-    url_ptr: *const u8,
-    url_len: usize,
-    start_sec: f64,
-    headers_ptr: *const u8,
-    headers_len: usize,
-) -> i32 {
-    // SAFETY: pointers must refer to readable buffers of the given lengths.
+pub fn bloodmpv_load(handle: u64, url: &[u8], start_sec: f64, headers: &[u8]) -> i32 {
+    // SAFETY: both slices describe valid readable buffers for the duration of the call.
     unsafe {
         raw::bloodmpv_load(
             handle,
-            url_ptr,
-            url_len,
+            url.as_ptr(),
+            url.len(),
             start_sec,
-            headers_ptr,
-            headers_len,
+            headers.as_ptr(),
+            headers.len(),
         )
     }
 }
@@ -192,28 +189,31 @@ pub fn bloodmpv_set_mute(handle: u64, muted: bool) -> i32 {
 }
 
 /// Cycle a property (for example `pause`, `mute`, `aid`, `sid`).
-pub fn bloodmpv_cycle(handle: u64, prop_ptr: *const u8, prop_len: usize) -> i32 {
-    // SAFETY: `prop_ptr` must refer to a readable buffer of `prop_len` bytes.
-    unsafe { raw::bloodmpv_cycle(handle, prop_ptr, prop_len) }
+pub fn bloodmpv_cycle(handle: u64, prop: &[u8]) -> i32 {
+    // SAFETY: `prop` describes a valid readable buffer for the duration of the call.
+    unsafe { raw::bloodmpv_cycle(handle, prop.as_ptr(), prop.len()) }
 }
 
 /// Add subtitle data from memory and return its track id.
-#[expect(clippy::too_many_arguments, reason = "mirrors the libbloodmpv C ABI")]
 pub fn bloodmpv_add_subtitle_data(
     handle: u64,
-    data_ptr: *const u8,
-    data_len: usize,
-    fmt_ptr: *const u8,
-    fmt_len: usize,
-    title_ptr: *const u8,
-    title_len: usize,
-    lang_ptr: *const u8,
-    lang_len: usize,
+    data: &[u8],
+    fmt: &[u8],
+    title: &[u8],
+    lang: &[u8],
 ) -> i64 {
-    // SAFETY: all pointers must refer to readable buffers of the given lengths.
+    // SAFETY: all slices describe valid readable buffers for the duration of the call.
     unsafe {
         raw::bloodmpv_add_subtitle_data(
-            handle, data_ptr, data_len, fmt_ptr, fmt_len, title_ptr, title_len, lang_ptr, lang_len,
+            handle,
+            data.as_ptr(),
+            data.len(),
+            fmt.as_ptr(),
+            fmt.len(),
+            title.as_ptr(),
+            title.len(),
+            lang.as_ptr(),
+            lang.len(),
         )
     }
 }
@@ -226,21 +226,23 @@ pub fn bloodmpv_select_track(handle: u64, kind: i32, id: i64) -> i32 {
 }
 
 /// Fetch a playback snapshot.
-pub fn bloodmpv_get_status(handle: u64, out: *mut BloodMpvStatus) -> i32 {
-    // SAFETY: `out` must point to a writable `BloodMpvStatus`.
+pub fn bloodmpv_get_status(handle: u64, out: &mut BloodMpvStatus) -> i32 {
+    // SAFETY: `out` is a valid, exclusively borrowed writable `BloodMpvStatus`.
     unsafe { raw::bloodmpv_get_status(handle, out) }
 }
 
-/// Read a property as a string into `buf_ptr`, returning the byte length.
-pub fn bloodmpv_get_property_string(
-    handle: u64,
-    name_ptr: *const u8,
-    name_len: usize,
-    buf_ptr: *mut u8,
-    buf_len: usize,
-) -> usize {
-    // SAFETY: both pointers must refer to valid buffers of their given lengths.
-    unsafe { raw::bloodmpv_get_property_string(handle, name_ptr, name_len, buf_ptr, buf_len) }
+/// Read a property as a string into `buf`, returning the byte length.
+pub fn bloodmpv_get_property_string(handle: u64, name: &[u8], buf: &mut [u8]) -> usize {
+    // SAFETY: both slices describe valid buffers for the duration of the call.
+    unsafe {
+        raw::bloodmpv_get_property_string(
+            handle,
+            name.as_ptr(),
+            name.len(),
+            buf.as_mut_ptr(),
+            buf.len(),
+        )
+    }
 }
 
 /// Number of tracks in the current file.
@@ -250,8 +252,8 @@ pub fn bloodmpv_track_count(handle: u64) -> u64 {
 }
 
 /// Fetch track `index` into `out`.
-pub fn bloodmpv_get_track(handle: u64, index: u64, out: *mut BloodMpvTrack) -> i32 {
-    // SAFETY: `out` must point to a writable `BloodMpvTrack`.
+pub fn bloodmpv_get_track(handle: u64, index: u64, out: &mut BloodMpvTrack) -> i32 {
+    // SAFETY: `out` is a valid, exclusively borrowed writable `BloodMpvTrack`.
     unsafe { raw::bloodmpv_get_track(handle, index, out) }
 }
 
@@ -265,8 +267,8 @@ pub fn bloodmpv_step(handle: u64, timeout_ms: u32) -> i32 {
 }
 
 /// Lock the latest decoded frame view until [`bloodmpv_unlock_latest_frame`].
-pub fn bloodmpv_lock_latest_frame(handle: u64, out: *mut BloodMpvFrameView) -> bool {
-    // SAFETY: `out` must point to a writable `BloodMpvFrameView`.
+pub fn bloodmpv_lock_latest_frame(handle: u64, out: &mut BloodMpvFrameView) -> bool {
+    // SAFETY: `out` is a valid, exclusively borrowed writable `BloodMpvFrameView`.
     unsafe { raw::bloodmpv_lock_latest_frame(handle, out) }
 }
 
@@ -281,7 +283,7 @@ mod raw {
 
     #[link(name = "bloodmpv")]
     unsafe extern "C" {
-        pub(super) fn blood_thread_enter();
+        pub(super) fn blood_thread_enter() -> i32;
         pub(super) fn blood_thread_leave();
         pub(super) fn blood_last_trap_code() -> i32;
         pub(super) fn bloodmpv_api_version() -> u64;

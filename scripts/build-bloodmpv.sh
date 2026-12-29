@@ -5,21 +5,58 @@
 # the bundled copies cannot come from Homebrew.
 #
 #   scripts/build-bloodmpv.sh [prefix]     # default prefix: target/bloodmpv
+#   scripts/build-bloodmpv.sh --print-source
 #
 # Sources are pinned by version and SHA-256 (the versions Homebrew ships).
+# bloodmpv itself comes from BLOODMPV_DIR when present, otherwise from
+# BLOODMPV_REPO at the pinned BLOODMPV_REF.
 # Only what ztriton uses is enabled: VideoToolbox decoding, SDL2 for bloodmpv's
 # window/audio output, and libass subtitles with CoreText fonts and dav1d for
 # software AV1.
 set -euo pipefail
 
 REPO=$(cd "$(dirname "$0")/.." && pwd)
-PREFIX=$(mkdir -p "${1:-$REPO/target/bloodmpv}" && cd "${1:-$REPO/target/bloodmpv}" && pwd)
 WORK="$REPO/target/bloodmpv-build"
-BLOODMPV_DIR=${BLOODMPV_DIR:-/Users/anhnt/Projects/bloodmpv}
-BLOOD=${BLOOD:-/Users/anhnt/.blood/bin/blood}
+BLOODMPV_DIR=${BLOODMPV_DIR:-$HOME/Projects/bloodmpv}
+BLOODMPV_REPO=${BLOODMPV_REPO:-https://github.com/tuananh131001/bloodmpv.git}
+BLOODMPV_REF=${BLOODMPV_REF:-e91714da0f88338e8193df8b321c4f7a5a397035}
+BLOODMPV_CACHE=${BLOODMPV_CACHE:-${XDG_CACHE_HOME:-$HOME/.cache}/ztriton/bloodmpv}
+BLOOD=${BLOOD:-$(command -v blood 2>/dev/null || echo "$HOME/.blood/bin/blood")}
 MACOS_MIN=${MACOS_MIN:-14.4}
 JOBS=$(sysctl -n hw.ncpu)
 
+resolve_bloodmpv_source() {
+    if [ -d "$BLOODMPV_DIR" ]; then
+        (cd "$BLOODMPV_DIR" && pwd)
+        return 0
+    fi
+    if [ ! -d "$BLOODMPV_CACHE/.git" ]; then
+        echo "==> bloodmpv source not found at $BLOODMPV_DIR; fetching $BLOODMPV_REPO" >&2
+        mkdir -p "$(dirname "$BLOODMPV_CACHE")"
+        if ! git clone --no-checkout "$BLOODMPV_REPO" "$BLOODMPV_CACHE" >&2; then
+            echo "error: could not clone $BLOODMPV_REPO" >&2
+            exit 1
+        fi
+    fi
+    if ! git -C "$BLOODMPV_CACHE" fetch --force --tags origin >/dev/null 2>&1; then
+        echo "warning: could not fetch updates from $BLOODMPV_REPO; using existing checkout" >&2
+    fi
+    if ! git -C "$BLOODMPV_CACHE" rev-parse --verify --quiet "${BLOODMPV_REF}^{commit}" >/dev/null 2>&1; then
+        git -C "$BLOODMPV_CACHE" fetch --force --tags origin "$BLOODMPV_REF" >/dev/null 2>&1 || true
+    fi
+    if ! git -C "$BLOODMPV_CACHE" checkout --force --detach "$BLOODMPV_REF" >/dev/null 2>&1; then
+        echo "error: could not check out bloodmpv $BLOODMPV_REF from $BLOODMPV_REPO" >&2
+        exit 1
+    fi
+    (cd "$BLOODMPV_CACHE" && pwd)
+}
+
+if [ "${1:-}" = "--print-source" ]; then
+    resolve_bloodmpv_source
+    exit 0
+fi
+
+PREFIX=$(mkdir -p "${1:-$REPO/target/bloodmpv}" && cd "${1:-$REPO/target/bloodmpv}" && pwd)
 export MACOSX_DEPLOYMENT_TARGET=$MACOS_MIN
 export CFLAGS="-mmacosx-version-min=$MACOS_MIN -O2"
 export CXXFLAGS=$CFLAGS
@@ -144,27 +181,66 @@ build_sdl2() {
 }
 
 build_bloodmpv() {
-    if [ ! -d "$BLOODMPV_DIR" ]; then
-        echo "error: bloodmpv source not found at $BLOODMPV_DIR" >&2
-        exit 1
-    fi
+    local source src
+    source=$(resolve_bloodmpv_source)
     if [ ! -x "$BLOOD" ]; then
         echo "error: blood compiler not found at $BLOOD" >&2
         exit 1
     fi
+    src="$WORK/bloodmpv-src"
+    rm -rf "$src"
+    mkdir -p "$src"
+    rsync -a --exclude=/target --exclude=/.git --exclude=/include --exclude=/bloodmpv \
+        "$source/" "$src/"
+    # bloodmpv's package.blood points the linker at Homebrew's libraries; strip
+    # those flags in our copy so it links the libraries built here without
+    # modifying the user's checkout. LIBRARY_PATH below finds them in $PREFIX.
+    python3 - "$src/package.blood" <<'PY'
+import re
+import sys
+
+path = sys.argv[1]
+with open(path) as file:
+    text = file.read()
+
+def patch_ld_flags(match):
+    flags = re.findall(r'"([^"]*)"', match.group(1))
+    retargeted = False
+    kept = []
+    for flag in flags:
+        if flag.startswith("-L/opt/homebrew") or flag.startswith("-L/usr/local"):
+            retargeted = True
+            continue
+        if flag.startswith("-Wl,-rpath,/opt/homebrew") or flag.startswith("-Wl,-rpath,/usr/local"):
+            retargeted = True
+            flag = "-Wl,-rpath,@loader_path"
+        kept.append(flag)
+    if retargeted and "-Wl,-rpath,@loader_path" not in kept:
+        kept.append("-Wl,-rpath,@loader_path")
+    return "ld_flags: [" + ", ".join(f'"{flag}"' for flag in kept) + "]"
+
+text = re.sub(r"ld_flags:\s*\[([^\]]*)\]", patch_ld_flags, text)
+with open(path, "w") as file:
+    file.write(text)
+PY
+    if grep -qE -- '-L(/opt/homebrew|/usr/local)' "$src/package.blood"; then
+        echo "error: could not retarget bloodmpv linker flags in $src/package.blood" >&2
+        exit 1
+    fi
     mkdir -p "$PREFIX/include" "$PREFIX/lib"
     (
-        cd "$BLOODMPV_DIR"
-        "$BLOOD" build --target macos-arm64 --release --emit cdylib \
-            --emit-header "$PREFIX/include/bloodmpv.h" \
-            -o "$PREFIX/lib/libbloodmpv.dylib"
+        cd "$src"
+        LIBRARY_PATH="$PREFIX/lib${LIBRARY_PATH:+:$LIBRARY_PATH}" \
+            "$BLOOD" build --target macos-arm64 --release --emit cdylib \
+                --emit-header "$PREFIX/include/bloodmpv.h" \
+                -o "$PREFIX/lib/libbloodmpv.dylib"
     )
     install_name_tool -id "@rpath/libbloodmpv.dylib" "$PREFIX/lib/libbloodmpv.dylib"
-    # bloodmpv's package links Homebrew's libraries; point those load commands
-    # at the libraries built here so the bundle stays self-contained. Use
-    # @rpath names (resolved via @loader_path) because the absolute build
-    # prefix is longer than the Homebrew paths and would not fit in the
-    # existing load commands without header padding.
+    # The patched package links the libraries built here; remap any dependency
+    # or rpath that still points at Homebrew to the prefix/bundle copies as a
+    # safety net. Use @rpath names (resolved via @loader_path) because the
+    # absolute build prefix is longer than the Homebrew paths and would not fit
+    # in the existing load commands without header padding.
     while read -r dependency; do
         case "$dependency" in
             /opt/homebrew/* | /usr/local/*) ;;

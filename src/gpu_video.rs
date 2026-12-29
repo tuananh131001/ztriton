@@ -151,7 +151,7 @@ fn copy_plane(
     if source_stride < row_bytes {
         bail!("{name} source stride {source_stride} is smaller than row bytes {row_bytes}");
     }
-    if height > 0 {
+    let required = if height > 0 {
         let required = source_stride
             .checked_mul(height - 1)
             .and_then(|bytes| bytes.checked_add(row_bytes))
@@ -159,7 +159,10 @@ fn copy_plane(
         if source.len() < required {
             bail!("{name} source has {} bytes, need {required}", source.len());
         }
-    }
+        required
+    } else {
+        0
+    };
     // SAFETY: the buffer is locked for the caller's scope, and the plane has
     // `height` rows of `destination_stride` bytes; rows are copied only within them.
     let base = unsafe { buffer.get_base_address_of_plane(plane_index) };
@@ -167,6 +170,13 @@ fn copy_plane(
         bail!("{name} plane base address is null");
     }
     let base = base.cast::<u8>();
+    if height > 0 && source_stride == destination_stride {
+        // Matching strides let the whole plane move in one copy instead of
+        // thousands of row-sized copies.
+        let destination = unsafe { std::slice::from_raw_parts_mut(base, required) };
+        destination.copy_from_slice(&source[..required]);
+        return Ok(());
+    }
     for row in 0..height {
         let start = row * source_stride;
         let source_row = source

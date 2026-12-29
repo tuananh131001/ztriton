@@ -188,6 +188,14 @@ fn lower_bitrate_plays_smoothly_on_a_slow_link() -> Result<()> {
         eprintln!("SKIP: no Jellyfin server configured (set JELLYFIN_URL or fill in .env)");
         return Ok(());
     };
+    let direct_url = url::Url::parse(&direct.base)?;
+    if direct_url.scheme() != "http" {
+        eprintln!(
+            "SKIP: the slow-network proxy only forwards plain HTTP; configured server is {}",
+            direct_url.scheme()
+        );
+        return Ok(());
+    }
     let link_kbps: u64 = std::env::var("ZTRITON_SLOW_LINK_KBPS").ok().and_then(|v| v.parse().ok()).unwrap_or(4000);
     let wall = Duration::from_secs(40);
     let search = std::env::var("ZTRITON_TEST_SLOW_SEARCH").ok();
@@ -211,19 +219,10 @@ fn lower_bitrate_plays_smoothly_on_a_slow_link() -> Result<()> {
         },
     };
     let item = VideoRef { id: item_id, name: item_name };
-    // The proxy forwards plain TCP, so an HTTPS server URL is mapped to its
-    // standard HTTP port; the same session token authenticates either way.
-    let direct_url = url::Url::parse(&direct.base)?;
-    let upstream_url = if direct_url.scheme() == "https" {
-        format!("http://{}:8096", direct_url.host_str().context("server URL has no host")?)
-    } else {
-        direct.base.clone()
-    };
-    let upstream = url::Url::parse(&upstream_url)?;
     let upstream = format!(
         "{}:{}",
-        upstream.host_str().context("server URL has no host")?,
-        upstream.port_or_known_default().context("server URL has no port")?
+        direct_url.host_str().context("server URL has no host")?,
+        direct_url.port_or_known_default().context("server URL has no port")?
     );
     let port = start_slow_proxy(upstream, link_kbps)?;
     let jf = credentials::connect_to(&format!("http://127.0.0.1:{port}"))?

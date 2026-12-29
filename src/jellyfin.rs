@@ -46,6 +46,13 @@ fn enc(s: &str) -> String {
     url::form_urlencoded::byte_serialize(s.as_bytes()).collect()
 }
 
+fn is_text_subtitle_codec(codec: Option<&str>) -> bool {
+    matches!(
+        codec.map(|codec| codec.to_ascii_lowercase()).as_deref(),
+        Some("srt" | "subrip" | "ass" | "ssa" | "webvtt" | "vtt" | "mov_text" | "tx3g" | "text")
+    )
+}
+
 /// An authenticated connection to one Jellyfin server.
 #[derive(Clone)]
 pub struct Jellyfin {
@@ -556,8 +563,9 @@ impl Jellyfin {
         format!("{}/Videos/{}/stream?static=true", self.base, enc(item_id))
     }
 
-    /// Subtitles stored as separate files next to the video. The static stream
-    /// only carries embedded tracks, so these must be added to mpv separately.
+    /// Subtitles mpv must load as separate files: sidecar subtitle files plus
+    /// embedded text tracks extracted by the server (bloodmpv does not render
+    /// embedded subtitle streams itself).
     pub fn external_subtitles(&self, item_id: &str) -> Result<Vec<crate::player::ExternalSubtitle>> {
         let item: ItemMediaSources = self.get_json(&format!(
             "/Items/{}?userId={}&Fields=MediaSources",
@@ -568,17 +576,22 @@ impl Jellyfin {
         let Some(source) = item.media_sources.into_iter().next() else {
             return Ok(Vec::new());
         };
-        Ok(self.subtitle_files(item_id, &source, false))
+        Ok(self.subtitle_files(item_id, &source))
     }
 
     /// Subtitle tracks of `source` that mpv must load as separate files: the
-    /// sidecar files, plus the embedded text tracks when `embedded_too` (a
-    /// transcoded stream carries no subtitles, so the server extracts them).
-    fn subtitle_files(&self, item_id: &str, source: &MediaSource, embedded_too: bool) -> Vec<crate::player::ExternalSubtitle> {
+    /// sidecar files and the text-based embedded tracks. Both direct play and
+    /// transcodes request the server's subtitle extraction endpoint, because
+    /// bloodmpv relies on libass and does not decode embedded streams.
+    fn subtitle_files(&self, item_id: &str, source: &MediaSource) -> Vec<crate::player::ExternalSubtitle> {
         source
             .media_streams
             .iter()
-            .filter(|s| s.kind == "Subtitle" && s.supports_external_stream && (s.is_external || embedded_too))
+            .filter(|s| {
+                s.kind == "Subtitle"
+                    && s.supports_external_stream
+                    && (s.is_external || is_text_subtitle_codec(s.codec.as_deref()))
+            })
             .map(|s| {
                 // Keep text formats as-is (ASS styling); anything else Jellyfin converts to SRT.
                 let format = match s.codec.as_deref() {
@@ -655,7 +668,7 @@ impl Jellyfin {
             .and_then(|url| query_value(url, "TranscodeReasons"))
             .map(|reasons| reasons.split(',').map(str::to_string).collect())
             .unwrap_or_default();
-        let subtitles = self.subtitle_files(item_id, &source, method == PlayMethod::Transcode);
+        let subtitles = self.subtitle_files(item_id, &source);
         Ok(PlaybackStream {
             url,
             identity: StreamIdentity {

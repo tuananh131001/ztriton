@@ -24,13 +24,7 @@ pub fn connect() -> Result<Option<Jellyfin>> {
     if let Some(credentials) = load()? {
         return Ok(Some(Jellyfin::login(&credentials.url, &credentials.user, &credentials.password)?));
     }
-    let Some(login) = ztriton::keychain::load()? else {
-        return Ok(None);
-    };
-    let Some(session) = login.session else {
-        return Ok(None);
-    };
-    Ok(Some(Jellyfin::resume_session(&login.server, &session.user_id, &session.token)?))
+    connect_keychain(None)
 }
 
 /// Like [`connect`], but against `base` (for example a local test proxy),
@@ -39,12 +33,31 @@ pub fn connect_to(base: &str) -> Result<Option<Jellyfin>> {
     if let Some(credentials) = load()? {
         return Ok(Some(Jellyfin::login(base, &credentials.user, &credentials.password)?));
     }
+    connect_keychain(Some(base))
+}
+
+/// Like [`connect`], but for tests that write the user's watch history.
+/// Those tests require explicit `.env`/environment credentials and only use
+/// the app's Keychain session with `ZTRITON_ALLOW_KEYCHAIN_WRITES=1`.
+pub fn connect_writable() -> Result<Option<Jellyfin>> {
+    if let Some(credentials) = load()? {
+        return Ok(Some(Jellyfin::login(&credentials.url, &credentials.user, &credentials.password)?));
+    }
+    let allowed = std::env::var("ZTRITON_ALLOW_KEYCHAIN_WRITES").is_ok_and(|value| value == "1");
+    if !allowed {
+        return Ok(None);
+    }
+    connect_keychain(None)
+}
+
+fn connect_keychain(base: Option<&str>) -> Result<Option<Jellyfin>> {
     let Some(login) = ztriton::keychain::load()? else {
         return Ok(None);
     };
     let Some(session) = login.session else {
         return Ok(None);
     };
+    let base = base.unwrap_or(&login.server);
     Ok(Some(Jellyfin::resume_session(base, &session.user_id, &session.token)?))
 }
 
