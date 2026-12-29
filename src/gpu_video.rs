@@ -119,8 +119,8 @@ impl Nv12Pool {
             buffer: &buffer,
             flags,
         };
-        copy_plane(&buffer, 0, y_plane, y_stride, "Y")?;
-        copy_plane(&buffer, 1, uv_plane, uv_stride, "UV")?;
+        copy_plane(&buffer, 0, 1, y_plane, y_stride, "Y")?;
+        copy_plane(&buffer, 1, 2, uv_plane, uv_stride, "UV")?;
         drop(_guard);
         Ok(buffer)
     }
@@ -130,23 +130,31 @@ impl Nv12Pool {
 fn copy_plane(
     buffer: &CVPixelBuffer,
     plane_index: usize,
+    bytes_per_pixel: usize,
     source: &[u8],
     source_stride: usize,
     name: &str,
 ) -> Result<()> {
-    let width = buffer.get_width_of_plane(plane_index);
+    // `CVPixelBufferGetWidthOfPlane` returns samples per row, not bytes. For
+    // NV12 plane 1 (interleaved CbCr), each sample is 2 bytes (`bytes_per_pixel = 2`).
+    let row_bytes = buffer
+        .get_width_of_plane(plane_index)
+        .checked_mul(bytes_per_pixel)
+        .ok_or_else(|| anyhow!("{name} row size overflow"))?;
     let height = buffer.get_height_of_plane(plane_index);
     let destination_stride = buffer.get_bytes_per_row_of_plane(plane_index);
-    if destination_stride < width {
-        bail!("{name} destination stride {destination_stride} is smaller than width {width}");
+    if destination_stride < row_bytes {
+        bail!(
+            "{name} destination stride {destination_stride} is smaller than row bytes {row_bytes}"
+        );
     }
-    if source_stride < width {
-        bail!("{name} source stride {source_stride} is smaller than width {width}");
+    if source_stride < row_bytes {
+        bail!("{name} source stride {source_stride} is smaller than row bytes {row_bytes}");
     }
     if height > 0 {
         let required = source_stride
             .checked_mul(height - 1)
-            .and_then(|bytes| bytes.checked_add(width))
+            .and_then(|bytes| bytes.checked_add(row_bytes))
             .ok_or_else(|| anyhow!("{name} source size overflow"))?;
         if source.len() < required {
             bail!("{name} source has {} bytes, need {required}", source.len());
@@ -155,21 +163,56 @@ fn copy_plane(
     // SAFETY: the buffer is locked for the caller's scope, and the plane has
     // `height` rows of `destination_stride` bytes; rows are copied only within them.
     let base = unsafe { buffer.get_base_address_of_plane(plane_index) };
-    if base.is_null() && height > 0 && width > 0 {
+    if base.is_null() && height > 0 && row_bytes > 0 {
         bail!("{name} plane base address is null");
     }
     let base = base.cast::<u8>();
     for row in 0..height {
         let start = row * source_stride;
         let source_row = source
-            .get(start..start + width)
+            .get(start..start + row_bytes)
             .ok_or_else(|| anyhow!("{name} source row {row} is out of bounds"))?;
         // SAFETY: `base` is non-null and points at `height` rows of
-        // `destination_stride` bytes while the buffer remains locked; `width <=
+        // `destination_stride` bytes while the buffer remains locked; `row_bytes <=
         // destination_stride`, and the row is inside the plane.
         let destination_row =
-            unsafe { std::slice::from_raw_parts_mut(base.add(row * destination_stride), width) };
+            unsafe { std::slice::from_raw_parts_mut(base.add(row * destination_stride), row_bytes) };
         destination_row.copy_from_slice(source_row);
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use core_video::pixel_buffer::kCVPixelBufferLock_ReadOnly;
+
+    #[test]
+    #[expect(unsafe_code, reason = "reads locked CVPixelBuffer planes to verify upload")]
+    fn upload_nv12_copies_full_chroma_width() {
+        let (width, height) = (16usize, 8usize);
+        let y_plane: Vec<u8> = (0..width * height).map(|i| (i % 251) as u8).collect();
+        let uv_plane: Vec<u8> = (0..width * (height / 2))
+            .map(|i| 40u8.wrapping_add((i % 180) as u8))
+            .collect();
+
+        let mut pool = Nv12Pool::new();
+        let buffer = pool
+            .upload_nv12(width as u32, height as u32, &y_plane, width, &uv_plane, width)
+            .expect("upload_nv12 failed");
+
+        assert_eq!(buffer.lock_base_address(kCVPixelBufferLock_ReadOnly), 0);
+        let uv_stride = buffer.get_bytes_per_row_of_plane(1);
+        let uv_height = buffer.get_height_of_plane(1);
+        assert_eq!(uv_height, height / 2);
+        let uv_base = unsafe { buffer.get_base_address_of_plane(1) }.cast::<u8>();
+        assert!(!uv_base.is_null());
+        for row in 0..uv_height {
+            let dst_row =
+                unsafe { std::slice::from_raw_parts(uv_base.add(row * uv_stride), width) };
+            let src_row = &uv_plane[row * width..(row + 1) * width];
+            assert_eq!(dst_row, src_row, "UV mismatch on row {row}");
+        }
+        assert_eq!(buffer.unlock_base_address(kCVPixelBufferLock_ReadOnly), 0);
+    }
 }
