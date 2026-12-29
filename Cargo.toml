@@ -6,8 +6,6 @@ rust-version = "1.100"
 
 [dependencies]
 gpui = { version = "0.2.2", default-features = false, features = ["font-kit", "runtime_shaders"] }
-libmpv2 = "7"
-libmpv2-sys = "4"
 ureq = { version = "2", features = ["json"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
@@ -21,13 +19,10 @@ smallvec = "1"
 url = "2"
 parking_lot = "0.12"
 futures = "0.3"
-# GPU video path: offscreen CGL context, GL bindings and IOSurface-backed
-# CVPixelBuffers (core-video must match the version gpui uses).
-cgl = "0.3"
-gl = "0.14"
+# GPU video path: IOSurface-backed CVPixelBuffers (core-video must match the
+# version gpui uses).
 core-video = "0.4.3"
 core-foundation = "0.10"
-libc = "0.2"
 
 [profile.dev]
 opt-level = 1

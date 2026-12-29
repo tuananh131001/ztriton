@@ -47,13 +47,19 @@ trap 'kill "$PID" 2>/dev/null || true' EXIT
 
 if [ "$MODE" = play ]; then
     for _ in $(seq 1 120); do
-        grep -q "playback-restart" "$LOG" && break
+        grep -Eq "playback-restart|file-loaded" "$LOG" && break
         sleep 0.5
     done
-    grep -q "playback-restart" "$LOG" || { echo "playback never started, see $LOG" >&2; exit 1; }
+    grep -Eq "playback-restart|file-loaded" "$LOG" || { echo "playback never started, see $LOG" >&2; exit 1; }
 else
     sleep 10
 fi
+# Bring the app to the front so GPUI keeps drawing frames when launched from a
+# shell (macOS 14+ ignores activate(ignoringOtherApps:) from background processes).
+swift -e 'import AppKit
+let pid = pid_t(CommandLine.arguments[1])!
+_ = NSRunningApplication(processIdentifier: pid)?.activate(options: [.activateAllWindows, .activateIgnoringOtherApps])
+' "$PID" >/dev/null 2>&1 || true
 sleep "$WARMUP"
 
 top -l $((SECONDS_MEASURED + 1)) -s 1 -pid "$PID" -stats pid,cpu,mem,power >"$TOP" &

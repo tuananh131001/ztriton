@@ -82,17 +82,19 @@ fn playback_settings_drive_server_transcoding() -> Result<()> {
     if let Err(e) = env_logger::builder().is_test(true).try_init() {
         eprintln!("logger already initialised: {e}");
     }
-    let Some(credentials) = credentials::load()? else {
-        eprintln!("SKIP: no Jellyfin server configured (set JELLYFIN_URL or fill in .env)");
-        return Ok(());
-    };
     // Separate device id so the test never invalidates the app's session.
     // SAFETY: set before this test starts any threads that read the environment.
     unsafe { std::env::set_var("ZTRITON_DEVICE_ID", "ztriton-e2e-playback-settings") };
+    let Some(jf) = credentials::connect_writable()? else {
+        eprintln!(
+            "SKIP: this test writes watch history; set Jellyfin credentials in .env or ZTRITON_ALLOW_KEYCHAIN_WRITES=1"
+        );
+        return Ok(());
+    };
     let out = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("proof/playback-settings");
     std::fs::create_dir_all(&out)?;
     let mut log = Log(Vec::new());
-    let result = run(&credentials, &mut log);
+    let result = run(&jf, &mut log);
     if let Err(e) = &result {
         log.say(format!("FAILED: {e:#}"));
     }
@@ -100,8 +102,7 @@ fn playback_settings_drive_server_transcoding() -> Result<()> {
     result
 }
 
-fn run(credentials: &credentials::Credentials, log: &mut Log) -> Result<()> {
-    let jf = Jellyfin::login(&credentials.url, &credentials.user, &credentials.password)?;
+fn run(jf: &Jellyfin, log: &mut Log) -> Result<()> {
     let search = std::env::var("ZTRITON_TEST_SEARCH").ok();
     let item = jf.first_video(search.as_deref())?;
     log.say(format!("jellyfin {}: picked {} '{}' ({})", jf.base, item.kind, item.name, item.id));
@@ -171,7 +172,7 @@ fn run(credentials: &credentials::Credentials, log: &mut Log) -> Result<()> {
 
     jf.report_start(&item.id, 0.0, &stream.identity)?;
     let play_session_id = stream.identity.play_session_id.clone().context("no PlaySessionId")?;
-    let session = transcoding_session(&jf, 0, 360)?;
+    let session = transcoding_session(jf, 0, 360)?;
     log.say(format!("server /Sessions: {}", describe_session(&session)));
     ensure!(session.pointer("/PlayState/PlayMethod").and_then(|m| m.as_str()) == Some("Transcode"));
 
@@ -201,7 +202,7 @@ fn run(credentials: &credentials::Credentials, log: &mut Log) -> Result<()> {
     ensure!((status.position - position).abs() < 15.0, "restart jumped from {position:.2}s to {:.2}s", status.position);
     let new_session_id = restarted.identity.play_session_id.clone().context("no PlaySessionId")?;
     ensure!(new_session_id != play_session_id, "a restart must be a new play session");
-    let session = transcoding_session(&jf, 360, 480)?;
+    let session = transcoding_session(jf, 360, 480)?;
     log.say(format!("server /Sessions after restart: {}", describe_session(&session)));
     ensure!(session.pointer("/PlayState/PlayMethod").and_then(|m| m.as_str()) == Some("Transcode"));
     jf.report_stopped(&item.id, player.status().position, &restarted.identity)?;

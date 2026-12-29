@@ -5,8 +5,10 @@
 #   VM=other BASE=some-image scripts/vm-dmg.sh
 #
 # The build runs on a clean macOS rather than whatever this machine has
-# accumulated. The VM is kept between runs so Rust, the libmpv build and the
-# cargo target dir stay warm.
+# accumulated. The VM is kept between runs so Rust, the libbloodmpv build and
+# the cargo target dir stay warm. The host's Blood toolchain and bloodmpv
+# source (local BLOODMPV_DIR, or the pinned checkout fetched by
+# build-bloodmpv.sh) are shared read-only into the VM.
 set -euo pipefail
 
 VM=${VM:-ztriton-build}
@@ -14,6 +16,19 @@ BASE=${BASE:-tahoe-xcode}
 REPO=$(cd "$(dirname "$0")/.." && pwd)
 DIST="$REPO/dist"
 SHARED="/Volumes/My Shared Files"
+BLOOD=${BLOOD:-$(command -v blood 2>/dev/null || echo "$HOME/.blood/bin/blood")}
+BLOOD_HOME=${BLOOD_HOME:-$HOME/.blood}
+
+if [ ! -x "$BLOOD" ]; then
+    echo "error: blood compiler not found at $BLOOD — install Blood (https://blood-lang.org) or set BLOOD" >&2
+    exit 1
+fi
+if [ ! -x "$BLOOD_HOME/bin/blood" ]; then
+    echo "error: Blood installation not found at $BLOOD_HOME — set BLOOD_HOME to the directory containing bin/blood" >&2
+    exit 1
+fi
+BLOODMPV_SOURCE=$("$REPO/scripts/build-bloodmpv.sh" --print-source)
+echo "using bloodmpv source: $BLOODMPV_SOURCE"
 
 mkdir -p "$DIST"
 
@@ -29,7 +44,11 @@ vm_state() {
 started_here=false
 if [ "$(vm_state)" != "running" ]; then
     echo "starting VM $VM"
-    tart run "$VM" --no-graphics --dir "src:$REPO:ro" --dir "out:$DIST" >/dev/null 2>&1 &
+    tart run "$VM" --no-graphics \
+        --dir "src:$REPO:ro" \
+        --dir "bloodmpv:$BLOODMPV_SOURCE:ro" \
+        --dir "blood:$BLOOD_HOME:ro" \
+        --dir "out:$DIST" >/dev/null 2>&1 &
     started_here=true
 fi
 stop_vm() {
@@ -46,8 +65,8 @@ for _ in $(seq 60); do
 done
 
 # A VM started elsewhere may lack the shares this build reads and writes.
-if ! tart exec "$VM" test -d "$SHARED/src" -a -d "$SHARED/out"; then
-    echo "error: VM $VM is running without the src/out shares; stop it (tart stop $VM) and rerun" >&2
+if ! tart exec "$VM" test -d "$SHARED/src" -a -d "$SHARED/out" -a -d "$SHARED/bloodmpv" -a -x "$SHARED/blood/bin/blood"; then
+    echo "error: VM $VM is running without the src/out/blood/bloodmpv shares; stop it (tart stop $VM) and rerun" >&2
     exit 1
 fi
 
@@ -58,7 +77,7 @@ rsync -a --delete --exclude /target --exclude /dist --exclude /proof --exclude /
 cd ~/ztriton
 mise trust --quiet
 mise install
-mise exec -- make dmg
+BLOODMPV_DIR="$SHARED/bloodmpv" BLOOD="$SHARED/blood/bin/blood" mise exec -- make dmg
 cp dist/ztriton-*.dmg "$SHARED/out/"
 EOF
 )"

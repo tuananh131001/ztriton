@@ -1,10 +1,10 @@
 # ztriton — build & install the macOS app bundle.
 #
 #   make            build release binary
-#   make app        build dist/ztriton.app for macOS 13+: libmpv and its
-#                   dependencies are built from source for macOS 13
-#                   (scripts/build-libmpv.sh, into target/libmpv) and bundled
-#                   in Contents/Frameworks, so users need no mpv
+#   make app        build dist/ztriton.app for macOS 14.4+: libbloodmpv and its
+#                   dependencies are built from source for macOS 14.4
+#                   (scripts/build-bloodmpv.sh, into target/bloodmpv) and
+#                   bundled in Contents/Frameworks, so users need no mpv
 #   make dmg        build dist/ztriton-<version>.dmg (drag-to-Applications)
 #   make vm-dmg     build the dmg inside a Tart macOS VM (VM=ztriton-build,
 #                   cloned from BASE=tahoe-xcode) and copy it to dist/
@@ -27,6 +27,7 @@
 # screen and kept in the macOS Keychain (service dev.ztriton.player).
 #
 # Overrides: make install APP_DIR=/Applications BIN_DIR=/usr/local/bin
+#            BLOODMPV_DIR=... BLOOD=... BLOODMPV_REPO=... BLOODMPV_REF=...
 
 APP_NAME   := ztriton
 BUNDLE_ID  := dev.ztriton.player
@@ -38,37 +39,68 @@ CONFIG_DIR ?= $(HOME)/Library/Application Support/ztriton
 
 SIGN_IDENTITY ?= $(shell security find-identity -v -p codesigning | awk -F'"' '/"Apple Development: /{print $$2; exit}')
 
-MACOS_MIN  := 13.0
-MPV_PREFIX := $(CURDIR)/target/libmpv
-MPV_BUILT  := $(MPV_PREFIX)/.built-mpv
-ICNS       := target/$(APP_NAME).icns
+BLOODMPV_DIR  ?= $(HOME)/Projects/bloodmpv
+BLOOD         ?= $(shell command -v blood 2>/dev/null || echo "$(HOME)/.blood/bin/blood")
+BLOODMPV_REPO ?= https://github.com/tuananh131001/bloodmpv.git
+BLOODMPV_REF  ?= bddfc347f33f177b9280045c992e15232feb87c3
+
+MACOS_MIN         := 14.4
+BLOODMPV_PREFIX   := $(CURDIR)/target/bloodmpv
+BLOODMPV_BUILT    := $(BLOODMPV_PREFIX)/.built-bloodmpv
+BLOODMPV_LIB_DIR  ?= $(BLOODMPV_DIR)/target
+BLOODMPV_SOURCES  := $(shell if [ -d "$(BLOODMPV_DIR)" ]; then find "$(BLOODMPV_DIR)" \( -path '*/target' -o -path '*/.git' -o -path '*/include' \) -prune -o -type f \( -name '*.blood' -o -name '*.c' -o -name '*.h' -o -name 'MPV_VERSION' \) -print 2>/dev/null; fi)
+BLOODMPV_REV_STAMP := target/.bloodmpv-revision
+ICNS              := target/$(APP_NAME).icns
 
 TARGET_BIN := target/release/$(APP_NAME)
 BUNDLE     := dist/$(APP_NAME).app
 DMG        := dist/$(APP_NAME)-$(VERSION).dmg
 DMG_STAGING := dist/dmg-staging
 
-.PHONY: all build app-binary app dmg vm-dmg install uninstall test bench check-deps clean
+.PHONY: all build app-binary app dmg vm-dmg install uninstall test bench check-deps clean bloodmpv-dev FORCE
 
 all: build
 
 check-deps:
 	@command -v cargo >/dev/null || { echo "error: cargo not found (mise install / rustup)"; exit 1; }
-	@{ test -e /opt/homebrew/lib/libmpv.dylib || test -e /usr/local/lib/libmpv.dylib || test -n "$$MPV_LIB_DIR"; } \
-		|| { echo "error: libmpv not found — run: brew install mpv"; exit 1; }
+	@{ test -e "$(BLOODMPV_LIB_DIR)/libbloodmpv.dylib" || test -x "$(BLOOD)"; } \
+		|| { echo "error: blood not found at $(BLOOD) and no libbloodmpv.dylib in $(BLOODMPV_LIB_DIR) — run: make bloodmpv-dev"; exit 1; }
+
+# Fast development build of libbloodmpv into the bloodmpv checkout's target.
+bloodmpv-dev:
+	@test -d "$(BLOODMPV_DIR)" || { echo "error: bloodmpv source not found at $(BLOODMPV_DIR) — set BLOODMPV_DIR"; exit 1; }
+	@test -x "$(BLOOD)" || { echo "error: blood not found at $(BLOOD)"; exit 1; }
+	@mkdir -p "$(BLOODMPV_DIR)/target" "$(BLOODMPV_DIR)/include"
+	cd "$(BLOODMPV_DIR)" && "$(BLOOD)" build --release --emit cdylib \
+		--emit-header "$(BLOODMPV_DIR)/include/bloodmpv.h" \
+		-o "$(BLOODMPV_DIR)/target/libbloodmpv.dylib"
+	install_name_tool -id @rpath/libbloodmpv.dylib "$(BLOODMPV_DIR)/target/libbloodmpv.dylib"
 
 build: check-deps
-	cargo build --release
+	BLOODMPV_LIB_DIR="$(BLOODMPV_LIB_DIR)" cargo build --release
 
 # Homebrew bottles only run on the macOS they were built for, so the bundle
-# links against a libmpv built for MACOS_MIN instead.
-$(MPV_BUILT): scripts/build-libmpv.sh
-	rm -rf "$(MPV_PREFIX)"
-	MACOS_MIN=$(MACOS_MIN) scripts/build-libmpv.sh "$(MPV_PREFIX)"
+# links against a libbloodmpv built for MACOS_MIN instead.
+$(BLOODMPV_REV_STAMP): FORCE
+	@mkdir -p target
+	@{ if [ -d "$(BLOODMPV_DIR)/.git" ]; then \
+		git -C "$(BLOODMPV_DIR)" rev-parse HEAD; \
+		git -C "$(BLOODMPV_DIR)" status --porcelain; \
+		git -C "$(BLOODMPV_DIR)" diff --no-ext-diff; \
+	else \
+		echo "$(BLOODMPV_REF)"; \
+	fi; } 2>/dev/null | shasum -a 256 | awk '{ print $$1 }' > "$@.tmp"
+	@if cmp -s "$@.tmp" "$@"; then rm -f "$@.tmp"; else mv "$@.tmp" "$@"; fi
 
-app-binary: $(MPV_BUILT)
+$(BLOODMPV_BUILT): scripts/build-bloodmpv.sh $(BLOODMPV_SOURCES) $(BLOODMPV_REV_STAMP)
+	rm -rf "$(BLOODMPV_PREFIX)"
+	MACOS_MIN=$(MACOS_MIN) BLOODMPV_DIR="$(BLOODMPV_DIR)" BLOOD="$(BLOOD)" \
+		BLOODMPV_REPO="$(BLOODMPV_REPO)" BLOODMPV_REF="$(BLOODMPV_REF)" \
+		scripts/build-bloodmpv.sh "$(BLOODMPV_PREFIX)"
+
+app-binary: $(BLOODMPV_BUILT)
 	@command -v cargo >/dev/null || { echo "error: cargo not found (mise install / rustup)"; exit 1; }
-	MPV_LIB_DIR="$(MPV_PREFIX)/lib" MACOSX_DEPLOYMENT_TARGET=$(MACOS_MIN) cargo build --release
+	BLOODMPV_LIB_DIR="$(BLOODMPV_PREFIX)/lib" MACOSX_DEPLOYMENT_TARGET=$(MACOS_MIN) cargo build --release
 
 $(ICNS): resources/ztriton-icon.svg scripts/make-icns.sh
 	scripts/make-icns.sh resources/ztriton-icon.svg "$(ICNS)"
@@ -119,7 +151,9 @@ dmg: app
 	@echo "built $(DMG)"
 
 vm-dmg:
-	scripts/vm-dmg.sh
+	BLOOD="$(BLOOD)" BLOODMPV_DIR="$(BLOODMPV_DIR)" \
+		BLOODMPV_REPO="$(BLOODMPV_REPO)" BLOODMPV_REF="$(BLOODMPV_REF)" \
+		scripts/vm-dmg.sh
 
 install: app
 	@mkdir -p "$(APP_DIR)" "$(BIN_DIR)" "$(CONFIG_DIR)"
@@ -135,7 +169,7 @@ uninstall:
 	@echo "device id kept in: $(CONFIG_DIR); saved login kept in Keychain (Sign out in the app, or: security delete-generic-password -s $(BUNDLE_ID) -a session)"
 
 test: check-deps
-	cargo test --release -- --nocapture --test-threads=1
+	BLOODMPV_LIB_DIR="$(BLOODMPV_LIB_DIR)" cargo test --release -- --nocapture --test-threads=1
 
 bench: build
 	scripts/bench.sh $(TARGET_BIN)

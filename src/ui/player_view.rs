@@ -346,6 +346,7 @@ impl PlayerView {
             cx.notify();
             return;
         }
+        self.error = None;
         // Only now: after a failed restart the menu must keep showing what still plays.
         self.settings = Some(settings);
         let previous = self.stream.replace(ActiveStream {
@@ -620,8 +621,8 @@ impl PlayerView {
                 p.frames_rendered(),
                 self.presented,
                 self.presented_fps,
-                p.property_string("frame-drop-count"),
-                p.property_string("decoder-frame-drop-count"),
+                self.status.frame_drops,
+                self.status.decoder_drops,
                 self.status.hwdec
             );
         }
@@ -1210,7 +1211,8 @@ impl Render for PlayerView {
             .filter(|(_, t)| t.elapsed() < Duration::from_millis(1200))
             .map(|(m, _)| m.clone());
 
-        let video: AnyElement = match (&self.frame, &self.error) {
+        let playback_error = self.error.clone().or_else(|| self.status.error.clone());
+        let video: AnyElement = match (&self.frame, playback_error.as_deref()) {
             (_, Some(err)) => div()
                 .size_full()
                 .flex()
