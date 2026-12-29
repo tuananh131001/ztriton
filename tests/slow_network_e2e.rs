@@ -17,7 +17,7 @@ use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
-use ztriton::jellyfin::{Jellyfin, PlayMethod, PlaybackStream};
+use ztriton::jellyfin::{Jellyfin, PlayMethod, PlaybackStream, redact};
 use ztriton::playback_settings::{Bitrate, MAXIMUM_BITRATE, PlaybackSettings, format_bitrate};
 use ztriton::player::{Player, PlayerOptions};
 
@@ -92,6 +92,51 @@ struct Watched {
     movie_seconds: f64,
 }
 
+struct VideoRef {
+    id: String,
+    name: String,
+}
+
+/// The proof fixture "Bitrate Proof" may not exist on every server; fall back
+/// to any direct-play video whose bitrate is comfortably above the link cap.
+fn pick_high_bitrate_video(jf: &Jellyfin, link_kbps: u64) -> Result<Option<(String, String)>> {
+    let session = jf.saved_session();
+    let auth = format!(r#"MediaBrowser Token="{}""#, session.token);
+    let response = ureq::get(&format!(
+        "{}/Items?userId={}&Recursive=true&IncludeItemTypes=Movie,Episode&Fields=MediaSources&Limit=2000",
+        jf.base, session.user_id
+    ))
+    .set("Authorization", &auth)
+    .call()
+    .map_err(|e| anyhow::anyhow!("list library: {e}"))?;
+    let body: serde_json::Value = response.into_json()?;
+    let minimum = link_kbps * 1000 * 2;
+    let mut candidates = Vec::new();
+    for item in body.get("Items").and_then(serde_json::Value::as_array).into_iter().flatten() {
+        let Some(source) = item.pointer("/MediaSources/0") else { continue };
+        let bitrate = source.get("Bitrate").and_then(serde_json::Value::as_u64).unwrap_or(0);
+        let direct_play = source.get("SupportsDirectPlay").and_then(serde_json::Value::as_bool).unwrap_or(false);
+        if !direct_play || bitrate < minimum {
+            continue;
+        }
+        let Some(id) = item.get("Id").and_then(serde_json::Value::as_str) else { continue };
+        let Some(name) = item.get("Name").and_then(serde_json::Value::as_str) else { continue };
+        let kind = item.get("Type").and_then(serde_json::Value::as_str).unwrap_or("");
+        candidates.push((kind == "Episode", bitrate, id.to_string(), name.to_string()));
+    }
+    // Episodes are short-form, bright, high-bitrate material: their opening
+    // seconds strain a throttled link, unlike a movie's quiet opening credits.
+    candidates.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| b.1.cmp(&a.1)));
+    for (_, bitrate, id, name) in candidates {
+        let stream = jf.playback_info(&id, &PlaybackSettings::default(), MAXIMUM_BITRATE, 0.0)?;
+        if stream.identity.method == PlayMethod::DirectPlay {
+            println!("picked direct-play video '{name}' ({id}) at {:.1} Mbps", bitrate as f64 / 1e6);
+            return Ok(Some((id, name)));
+        }
+    }
+    Ok(None)
+}
+
 /// Play `stream` for `wall` and measure how smoothly it went.
 fn watch(jf: &Jellyfin, stream: &PlaybackStream, wall: Duration) -> Result<Watched> {
     let player = Player::new(PlayerOptions { no_audio: true, ..Default::default() })?;
@@ -137,29 +182,52 @@ fn lower_bitrate_plays_smoothly_on_a_slow_link() -> Result<()> {
     if let Err(e) = env_logger::builder().is_test(true).try_init() {
         eprintln!("logger already initialised: {e}");
     }
-    let Some(credentials) = credentials::load()? else {
+    // SAFETY: set before this test starts any threads that read the environment.
+    unsafe { std::env::set_var("ZTRITON_DEVICE_ID", "ztriton-e2e-slow-network") };
+    let Some(direct) = credentials::connect()? else {
         eprintln!("SKIP: no Jellyfin server configured (set JELLYFIN_URL or fill in .env)");
         return Ok(());
     };
-    // SAFETY: set before this test starts any threads that read the environment.
-    unsafe { std::env::set_var("ZTRITON_DEVICE_ID", "ztriton-e2e-slow-network") };
     let link_kbps: u64 = std::env::var("ZTRITON_SLOW_LINK_KBPS").ok().and_then(|v| v.parse().ok()).unwrap_or(4000);
     let wall = Duration::from_secs(40);
-    let search = std::env::var("ZTRITON_TEST_SLOW_SEARCH").unwrap_or_else(|_| "Bitrate Proof".into());
-
-    let direct = Jellyfin::login(&credentials.url, &credentials.user, &credentials.password)?;
-    let Ok(item) = direct.first_video(Some(&search)) else {
-        eprintln!("SKIP: no video matching '{search}' on the server");
-        return Ok(());
+    let search = std::env::var("ZTRITON_TEST_SLOW_SEARCH").ok();
+    let (item_id, item_name) = match search.as_deref() {
+        Some(search) => match direct.first_video(Some(search)) {
+            Ok(item) => (item.id, item.name),
+            Err(_) => {
+                eprintln!("SKIP: no video matching '{search}' on the server");
+                return Ok(());
+            }
+        },
+        None => match direct.first_video(Some("Bitrate Proof")) {
+            Ok(item) => (item.id, item.name),
+            Err(_) => match pick_high_bitrate_video(&direct, link_kbps)? {
+                Some(video) => video,
+                None => {
+                    eprintln!("SKIP: no direct-play video above {} on the server", format_bitrate(link_kbps * 1000 * 2));
+                    return Ok(());
+                }
+            },
+        },
     };
-    let upstream = url::Url::parse(&direct.base)?;
+    let item = VideoRef { id: item_id, name: item_name };
+    // The proxy forwards plain TCP, so an HTTPS server URL is mapped to its
+    // standard HTTP port; the same session token authenticates either way.
+    let direct_url = url::Url::parse(&direct.base)?;
+    let upstream_url = if direct_url.scheme() == "https" {
+        format!("http://{}:8096", direct_url.host_str().context("server URL has no host")?)
+    } else {
+        direct.base.clone()
+    };
+    let upstream = url::Url::parse(&upstream_url)?;
     let upstream = format!(
         "{}:{}",
         upstream.host_str().context("server URL has no host")?,
         upstream.port_or_known_default().context("server URL has no port")?
     );
     let port = start_slow_proxy(upstream, link_kbps)?;
-    let jf = Jellyfin::login(&format!("http://127.0.0.1:{port}"), &credentials.user, &credentials.password)?;
+    let jf = credentials::connect_to(&format!("http://127.0.0.1:{port}"))?
+        .context("no Jellyfin credentials or Keychain session")?;
 
     let out = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("proof/slow-network");
     std::fs::create_dir_all(&out)?;
@@ -196,6 +264,7 @@ fn lower_bitrate_plays_smoothly_on_a_slow_link() -> Result<()> {
             played_after_start,
             100.0 * watched.movie_seconds / played_after_start
         ));
+        say(format!("         stream: {}", redact(&stream.url)));
         results.push((name, stream.identity.method, watched));
     }
     std::fs::write(out.join("e2e.log"), log.join("\n") + "\n")?;

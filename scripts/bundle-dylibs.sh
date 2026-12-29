@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
-# Copy every non-system dylib the app binary needs (libmpv and its
+# Copy every non-system dylib the app binary needs (libbloodmpv and its
 # dependency tree) into the bundle's Contents/Frameworks and rewrite the load
-# commands to point there, so the app runs on Macs without Homebrew mpv.
+# commands to point there, so the app runs on Macs without Homebrew mpv or a
+# local libbloodmpv build.
 #
 #   scripts/bundle-dylibs.sh dist/ztriton.app/Contents/MacOS/ztriton
 #
@@ -92,7 +93,7 @@ relink() {
 # commands are already resolvable as-is.
 relink "$BINARY" "$BINARY" "@executable_path/../Frameworks"
 
-# Build-machine rpaths (Homebrew, the libmpv build prefix, the toolchain's
+# Build-machine rpaths (Homebrew, the libbloodmpv build prefix, the toolchain's
 # Swift directory) would let the bundle silently fall back to a local install,
 # hiding a missing dylib; drop them so only the bundled copies can load.
 for file in "$BINARY" "$FRAMEWORKS"/*.dylib; do

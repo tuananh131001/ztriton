@@ -82,17 +82,17 @@ fn playback_settings_drive_server_transcoding() -> Result<()> {
     if let Err(e) = env_logger::builder().is_test(true).try_init() {
         eprintln!("logger already initialised: {e}");
     }
-    let Some(credentials) = credentials::load()? else {
-        eprintln!("SKIP: no Jellyfin server configured (set JELLYFIN_URL or fill in .env)");
-        return Ok(());
-    };
     // Separate device id so the test never invalidates the app's session.
     // SAFETY: set before this test starts any threads that read the environment.
     unsafe { std::env::set_var("ZTRITON_DEVICE_ID", "ztriton-e2e-playback-settings") };
+    let Some(jf) = credentials::connect()? else {
+        eprintln!("SKIP: no Jellyfin server configured (set JELLYFIN_URL or fill in .env)");
+        return Ok(());
+    };
     let out = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("proof/playback-settings");
     std::fs::create_dir_all(&out)?;
     let mut log = Log(Vec::new());
-    let result = run(&credentials, &mut log);
+    let result = run(&jf, &mut log);
     if let Err(e) = &result {
         log.say(format!("FAILED: {e:#}"));
     }
@@ -100,8 +100,7 @@ fn playback_settings_drive_server_transcoding() -> Result<()> {
     result
 }
 
-fn run(credentials: &credentials::Credentials, log: &mut Log) -> Result<()> {
-    let jf = Jellyfin::login(&credentials.url, &credentials.user, &credentials.password)?;
+fn run(jf: &Jellyfin, log: &mut Log) -> Result<()> {
     let search = std::env::var("ZTRITON_TEST_SEARCH").ok();
     let item = jf.first_video(search.as_deref())?;
     log.say(format!("jellyfin {}: picked {} '{}' ({})", jf.base, item.kind, item.name, item.id));

@@ -1,34 +1,24 @@
-//! mpv playback core.
+//! bloodmpv playback core.
 //!
-//! * `libmpv2::Mpv` drives playback (options, commands, events).
-//! * Player state is *observed* (`observe_property`) on the event thread and
-//!   cached, so UI reads never block on the mpv core lock.
-//! * Video frames come from mpv's OpenGL render API on a dedicated render
-//!   thread that only calls `mpv_render_*` functions (as required by
-//!   render.h's threading rules) and owns an offscreen GL context. Each frame
-//!   stays on the GPU: it is converted to an NV12 IOSurface (see
-//!   [`crate::gpu_video`]) and published as a [`VideoFrame`] that GPUI draws
-//!   with Metal.
+//! * Every call into `libbloodmpv` happens on the dedicated `bloodmpv-play`
+//!   thread, which owns the thread-enter/leave pair and steps the player.
+//! * Player state and tracks are cached snapshots so UI reads never block on
+//!   the player core.
+//! * Decoded NV12 frames are copied into an IOSurface-backed `CVPixelBuffer`
+//!   (see [`crate::gpu_video`]) and published as a [`VideoFrame`] that GPUI
+//!   draws with Metal.
 
+use crate::bloodmpv_sys as sys;
+use crate::gpu_video::Nv12Pool;
 use anyhow::{Result, anyhow, bail};
-use libmpv2::{
-    Format, Mpv, SetData,
-    events::{Event, PropertyData},
-};
 use core_video::pixel_buffer::{CVPixelBuffer, kCVPixelBufferLock_ReadOnly};
-use libmpv2_sys as sys;
-use parking_lot::{Condvar, Mutex};
-use crate::gpu_video::{GlContext, Nv12Converter};
-use std::ffi::{CStr, c_int, c_void};
+use parking_lot::Mutex;
+use std::io::Read;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::mpsc::{Receiver, Sender, SyncSender, channel, sync_channel};
 use std::thread::JoinHandle;
-use std::time::{Duration, Instant};
-
-/// Largest frame we ask mpv to render. 4K sources are scaled down by mpv on
-/// the GPU, which keeps each frame buffer at 3 MB.
-const MAX_W: u32 = 1920;
-const MAX_H: u32 = 1080;
+use std::time::Instant;
 
 /// One display-ready frame: an IOSurface-backed NV12 (BT.601 full range)
 /// pixel buffer that GPUI's `surface()` element draws directly.
@@ -44,9 +34,9 @@ pub struct VideoFrame {
 }
 
 // SAFETY: CVPixelBuffer is a reference-counted CoreFoundation object whose
-// retain/release are thread-safe. The render thread finishes writing (and waits
-// for the GPU) before publishing, and the pool only recycles a buffer once every
-// reference is gone, so shared access is read-only.
+// retain/release are thread-safe. The play thread finishes writing before
+// publishing, and the pool only recycles a buffer once every reference is
+// gone, so shared access is read-only.
 #[expect(unsafe_code, reason = "CVPixelBuffer is not marked Send by core-video")]
 unsafe impl Send for VideoFrame {}
 // SAFETY: see the Send impl; `&VideoFrame` only allows reads.
@@ -63,25 +53,25 @@ impl std::fmt::Debug for VideoFrame {
     }
 }
 
-/// One entry of mpv's track list.
+/// One entry of the player's track list.
 #[derive(Clone, Debug, Default)]
 pub struct Track {
-    /// mpv track id, unique per track type within the current file.
+    /// Track id, unique per track type within the current file.
     pub id: i64,
     /// `"audio"`, `"sub"` or `"video"`.
     pub kind: String,
-    /// Language tag as reported by mpv (e.g. `"eng"`), possibly empty.
+    /// Language tag as reported by the player (e.g. `"eng"`), possibly empty.
     pub language: String,
     /// Track title, possibly empty.
     pub title: String,
     /// Human-readable name for the UI.
     pub label: String,
-    /// Whether this track is currently playing.
+    /// Whether this track is currently selected.
     pub selected: bool,
 }
 
 /// A subtitle file served separately from the video stream (e.g. a Jellyfin
-/// sidecar `.srt`), added to mpv once the video has loaded.
+/// sidecar `.srt`), added to the player once the video has loaded.
 #[derive(Clone, Debug)]
 pub struct ExternalSubtitle {
     /// HTTP(S) URL of the subtitle file.
@@ -122,7 +112,7 @@ impl SubtitlePreference {
 }
 
 /// `Some(None)` = turn subtitles off, `Some(Some(id))` = select that track,
-/// `None` = nothing matches the preference, leave mpv's choice alone.
+/// `None` = nothing matches the preference, leave the player's choice alone.
 pub fn choose_subtitle(tracks: &[Track], preference: &SubtitlePreference) -> Option<Option<i64>> {
     let (language, title) = match preference {
         SubtitlePreference::Off => return Some(None),
@@ -137,9 +127,10 @@ pub fn choose_subtitle(tracks: &[Track], preference: &SubtitlePreference) -> Opt
 struct PendingSubtitles {
     external: Vec<ExternalSubtitle>,
     preference: Option<SubtitlePreference>,
+    headers: Vec<String>,
 }
 
-/// Snapshot of playback state, kept current by mpv property observers.
+/// Snapshot of playback state, kept current by the play thread.
 #[derive(Clone, Debug, Default)]
 pub struct Status {
     /// Playback position in seconds.
@@ -187,7 +178,7 @@ impl Default for PlayerOptions {
     }
 }
 
-/// Frame notification. Runs on the render thread: it MUST be non-blocking and
+/// Frame notification. Runs on the play thread: it MUST be non-blocking and
 /// must not call into `Player` (send on a channel / set a flag, nothing else).
 type FrameCallback = Arc<dyn Fn() + Send + Sync>;
 
@@ -198,36 +189,57 @@ struct Shared {
     /// moment another file is requested until it has loaded, so frames of the
     /// previous file never count as the new one playing.
     frames_before_current_file: AtomicU64,
-    /// Display size of the video, packed `(w << 32) | h`; written by the event
-    /// thread, read by the render thread (which may not call client APIs).
-    dsize: AtomicU64,
     status: Mutex<Status>,
     tracks: Mutex<Vec<Track>>,
-    /// Applied by the event thread on the next `FileLoaded`.
+    /// Applied by the play thread on the next `file_loaded`.
     pending_subtitles: Mutex<Option<PendingSubtitles>>,
-    /// Set by mpv's update callback, consumed by the render thread.
-    dirty: Mutex<bool>,
-    cv: Condvar,
     stop: AtomicBool,
     on_frame: Mutex<Option<FrameCallback>>,
     events: Mutex<Vec<String>>,
+    version: String,
     started: Instant,
 }
 
 impl Shared {
-    fn log_event(&self, msg: String) {
-        let line = format!("[{:>8.3}s] {msg}", self.started.elapsed().as_secs_f64());
-        log::info!("mpv: {msg}");
+    fn log_event(&self, message: String) {
+        let line = format!("[{:>8.3}s] {message}", self.started.elapsed().as_secs_f64());
+        log::info!("mpv: {message}");
         self.events.lock().push(line);
     }
 }
 
-/// An mpv instance with its render and event threads.
+enum Command {
+    Load {
+        url: String,
+        start_secs: f64,
+        headers: Vec<String>,
+        reply: SyncSender<Result<()>>,
+    },
+    Stop,
+    SetPaused(bool),
+    Seek {
+        value: f64,
+        mode: i32,
+    },
+    SetVolume(f64),
+    Cycle(String),
+    SelectTrack {
+        kind: i32,
+        id: i64,
+        reply: SyncSender<Result<()>>,
+    },
+    GetProperty {
+        name: String,
+        reply: SyncSender<String>,
+    },
+}
+
+/// A bloodmpv player instance with its play thread.
 pub struct Player {
-    mpv: Arc<Mpv>,
+    handle: u64,
     shared: Arc<Shared>,
-    render_thread: Option<JoinHandle<()>>,
-    event_thread: Option<JoinHandle<()>>,
+    commands: Sender<Command>,
+    play_thread: Option<JoinHandle<()>>,
 }
 
 impl std::fmt::Debug for Player {
@@ -238,166 +250,110 @@ impl std::fmt::Debug for Player {
     }
 }
 
-/// Raw mpv client API version of the *loaded* libmpv dylib.
-#[expect(unsafe_code, reason = "libmpv2 has no safe wrapper for mpv_client_api_version")]
+/// Raw client API version of the *loaded* `libbloodmpv` dylib.
 pub fn client_api_version() -> (u64, u64) {
-    // SAFETY: takes no arguments and only reads a constant from the loaded library.
-    let v = unsafe { sys::mpv_client_api_version() } as u64;
-    (v >> 16, v & 0xffff)
+    sys::blood_thread_enter();
+    let version = sys::bloodmpv_api_version();
+    sys::blood_thread_leave();
+    (version >> 16, version & 0xffff)
 }
 
-// Observed property ids.
-const P_TIME: u64 = 1;
-const P_DURATION: u64 = 2;
-const P_PAUSE: u64 = 3;
-const P_EOF: u64 = 4;
-const P_CACHE: u64 = 5;
-const P_CODEC: u64 = 6;
-const P_W: u64 = 7;
-const P_H: u64 = 8;
-const P_HWDEC: u64 = 9;
-const P_DW: u64 = 10;
-const P_DH: u64 = 11;
-const P_MUTE: u64 = 12;
-const P_VOLUME: u64 = 13;
-const P_TRACKS: u64 = 14;
-const P_AID: u64 = 15;
-const P_SID: u64 = 16;
+fn version_string() -> String {
+    sys::blood_thread_enter();
+    let mut buffer = vec![0u8; 256];
+    let mut length = sys::bloodmpv_version_string(buffer.as_mut_ptr(), buffer.len());
+    if length > buffer.len() {
+        let target = length.min(64 * 1024);
+        buffer.resize(target, 0);
+        length = sys::bloodmpv_version_string(buffer.as_mut_ptr(), buffer.len());
+    }
+    sys::blood_thread_leave();
+    let take = length.min(buffer.len());
+    c_field_string(&buffer[..take])
+}
+
+fn create_handle(options: &PlayerOptions) -> Result<u64> {
+    sys::blood_thread_enter();
+    let handle = sys::bloodmpv_create(options.no_audio, options.muted, options.volume);
+    let trap = if handle == 0 { sys::blood_last_trap_code() } else { 0 };
+    sys::blood_thread_leave();
+    if handle == 0 {
+        bail!("bloodmpv_create failed (trap code {trap})");
+    }
+    Ok(handle)
+}
+
+fn destroy_handle(handle: u64) {
+    if handle == 0 {
+        return;
+    }
+    sys::blood_thread_enter();
+    sys::bloodmpv_destroy(handle);
+    sys::blood_thread_leave();
+}
 
 impl Player {
-    /// Create mpv and start its render and event threads.
-    pub fn new(opts: PlayerOptions) -> Result<Self> {
+    /// Create bloodmpv and start its play thread.
+    pub fn new(options: PlayerOptions) -> Result<Self> {
         let (maj, min) = client_api_version();
         if maj < 2 || (maj == 2 && min < 6) {
-            bail!("libmpv client API {maj}.{min} is too old; mpv 0.42 (API >= 2.6) required");
+            bail!("bloodmpv client API {maj}.{min} is too old; mpv 0.42 (API >= 2.6) required");
         }
-
-        let mpv = Mpv::with_initializer(|init| {
-            init.set_option("vo", "libmpv")?;
-            // Zero-copy VideoToolbox decoding into GL textures; auto-safe
-            // falls back to software decoding for unsupported codecs.
-            init.set_option("hwdec", "auto-safe")?;
-            init.set_option("keep-open", "yes")?;
-            init.set_option("idle", "yes")?;
-            init.set_option("terminal", "no")?;
-            init.set_option("config", "no")?;
-            init.set_option("input-default-bindings", "no")?;
-            init.set_option("osc", "no")?;
-            init.set_option("ytdl", "no")?;
-            // Built-in Lua scripts (each its own VM and thread) and input
-            // handlers that only matter for mpv's own window; the UI uses none.
-            for script in [
-                "load-scripts",
-                "load-stats-overlay",
-                "load-console",
-                "load-select",
-                "load-positioning",
-                "load-commands",
-                "load-context-menu",
-                "load-auto-profiles",
-                "input-builtin-drag-and-drop",
-            ] {
-                init.set_option(script, "no")?;
-            }
-            init.set_option("cache", "yes")?;
-            // 20 s ahead covers network hiccups; the caps bound RAM for
-            // high-bitrate files (mpv keeps 50 MiB behind by default).
-            init.set_option("demuxer-max-bytes", "32MiB")?;
-            init.set_option("demuxer-max-back-bytes", "8MiB")?;
-            init.set_option("demuxer-readahead-secs", "20")?;
-            init.set_option("sub-auto", "fuzzy")?;
-            init.set_option("volume", opts.volume)?;
-            init.set_option("mute", if opts.muted { "yes" } else { "no" })?;
-            if opts.no_audio {
-                init.set_option("ao", "null")?;
-            }
-            Ok(())
-        })
-        .map_err(|e| anyhow!("mpv init failed: {e:?}"))?;
-
-        for (name, fmt, id) in [
-            ("time-pos", Format::Double, P_TIME),
-            ("duration", Format::Double, P_DURATION),
-            ("pause", Format::Flag, P_PAUSE),
-            ("eof-reached", Format::Flag, P_EOF),
-            ("paused-for-cache", Format::Flag, P_CACHE),
-            ("video-codec", Format::String, P_CODEC),
-            ("video-params/w", Format::Int64, P_W),
-            ("video-params/h", Format::Int64, P_H),
-            ("hwdec-current", Format::String, P_HWDEC),
-            ("dwidth", Format::Int64, P_DW),
-            ("dheight", Format::Int64, P_DH),
-            ("mute", Format::Flag, P_MUTE),
-            ("volume", Format::Double, P_VOLUME),
-            ("track-list/count", Format::Int64, P_TRACKS),
-            ("aid", Format::String, P_AID),
-            ("sid", Format::String, P_SID),
-        ] {
-            mpv.observe_property(name, fmt, id)
-                .map_err(|e| anyhow!("observe {name}: {e:?}"))?;
-        }
-
+        let handle = create_handle(&options)?;
+        let version = version_string();
+        let version = if version.is_empty() {
+            "bloodmpv".to_string()
+        } else {
+            version
+        };
         let shared = Arc::new(Shared {
             latest: Mutex::new(None),
             frames_rendered: AtomicU64::new(0),
             frames_before_current_file: AtomicU64::new(0),
-            dsize: AtomicU64::new(0),
             status: Mutex::new(Status::default()),
             tracks: Mutex::new(Vec::new()),
             pending_subtitles: Mutex::new(None),
-            dirty: Mutex::new(false),
-            cv: Condvar::new(),
             stop: AtomicBool::new(false),
             on_frame: Mutex::new(None),
             events: Mutex::new(Vec::new()),
+            version: version.clone(),
             started: Instant::now(),
         });
         shared.log_event(format!(
-            "libmpv loaded: client API {maj}.{min}, {}",
-            mpv.get_property::<String>("mpv-version").unwrap_or_default()
+            "bloodmpv loaded: client API {maj}.{min}, {version}"
         ));
 
-        // Build Self first so Drop cleans up whatever got started on any error.
-        let mut this = Self {
-            mpv: Arc::new(mpv),
-            shared,
-            render_thread: None,
-            event_thread: None,
+        let (commands, command_receiver) = channel();
+        let thread = {
+            let shared = shared.clone();
+            std::thread::Builder::new()
+                .name("bloodmpv-play".into())
+                .spawn(move || play_loop(handle, shared, command_receiver))
         };
-
-        // Render context must exist before a file is loaded (vo=libmpv).
-        let (ready_tx, ready_rx) = std::sync::mpsc::channel::<Result<()>>();
-        this.render_thread = Some({
-            let mpv = this.mpv.clone();
-            let shared = this.shared.clone();
-            std::thread::Builder::new()
-                .name("mpv-render".into())
-                .spawn(move || render_loop(mpv, shared, ready_tx))?
-        });
-        ready_rx
-            .recv()
-            .map_err(|e| anyhow!("render thread died during init: {e}"))??;
-
-        this.event_thread = Some({
-            let mpv = this.mpv.clone();
-            let shared = this.shared.clone();
-            std::thread::Builder::new()
-                .name("mpv-events".into())
-                .spawn(move || event_loop(mpv, shared))?
-        });
-
-        Ok(this)
+        let play_thread = match thread {
+            Ok(thread) => thread,
+            Err(error) => {
+                destroy_handle(handle);
+                return Err(error.into());
+            }
+        };
+        Ok(Self {
+            handle,
+            shared,
+            commands,
+            play_thread: Some(play_thread),
+        })
     }
 
-    /// Called on the render thread every time a new frame is published.
+    /// Called on the play thread every time a new frame is published.
     /// The callback must be non-blocking and must not call into `Player`.
-    pub fn set_frame_callback(&self, f: impl Fn() + Send + Sync + 'static) {
-        *self.shared.on_frame.lock() = Some(Arc::new(f));
+    pub fn set_frame_callback(&self, callback: impl Fn() + Send + Sync + 'static) {
+        *self.shared.on_frame.lock() = Some(Arc::new(callback));
     }
 
     /// Load a URL, optionally starting at `start_secs`, with optional HTTP
     /// headers (e.g. auth). Both are *per-file* options, so neither leaks into
-    /// later loads, and the header is not set globally on the mpv handle.
+    /// later loads, and the header is not set globally on the player handle.
     pub fn load(&self, url: &str, start_secs: f64, headers: &[String]) -> Result<()> {
         self.load_with_subtitles(url, start_secs, headers, Vec::new(), None)
     }
@@ -413,41 +369,39 @@ impl Player {
         external: Vec<ExternalSubtitle>,
         preference: Option<SubtitlePreference>,
     ) -> Result<()> {
-        *self.shared.pending_subtitles.lock() = Some(PendingSubtitles { external, preference });
-        let mut opts = vec![];
-        if start_secs > 1.0 {
-            opts.push(format!("start={start_secs:.3}"));
+        if headers.iter().any(|header| header.contains(',')) {
+            bail!("HTTP header values must not contain ','");
         }
-        if !headers.is_empty() {
-            if headers.iter().any(|h| h.contains(',')) {
-                bail!("HTTP header values must not contain ','");
-            }
-            // %len% quoting lets the value contain '=', ':', '"' and spaces.
-            let v = headers.join(",");
-            opts.push(format!("http-header-fields=%{}%{v}", v.len()));
-        }
-        let per_file = opts.join(",");
-        self.shared.frames_before_current_file.store(u64::MAX, Ordering::Release);
-        // mpv >= 0.38: loadfile <url> <flags> <index> <options>
-        self.mpv
-            .command("loadfile", &[url, "replace", "-1", &per_file])
-            .map_err(|e| anyhow!("loadfile: {e:?}"))?;
-        self.set("pause", false);
+        *self.shared.pending_subtitles.lock() = Some(PendingSubtitles {
+            external,
+            preference,
+            headers: headers.to_vec(),
+        });
+        self.shared
+            .frames_before_current_file
+            .store(u64::MAX, Ordering::Release);
+        let (reply, response) = sync_channel(1);
+        self.send_command(Command::Load {
+            url: url.to_string(),
+            start_secs,
+            headers: headers.to_vec(),
+            reply,
+        })?;
+        response
+            .recv()
+            .map_err(|_| anyhow!("bloodmpv play thread stopped"))??;
         Ok(())
     }
 
-    /// Fire-and-forget command: a failure is logged rather than returned,
-    /// because callers (key presses, UI clicks) have nothing to recover.
-    fn run(&self, name: &str, args: &[&str]) {
-        if let Err(e) = self.mpv.command(name, args) {
-            self.shared.log_event(format!("{name} {args:?} failed: {e:?}"));
-        }
+    fn send_command(&self, command: Command) -> Result<()> {
+        self.commands
+            .send(command)
+            .map_err(|_| anyhow!("bloodmpv play thread stopped"))
     }
 
-    /// Like [`Self::run`], for setting a property.
-    fn set<T: SetData>(&self, name: &str, value: T) {
-        if let Err(e) = self.mpv.set_property(name, value) {
-            self.shared.log_event(format!("set {name} failed: {e:?}"));
+    fn post(&self, command: Command) {
+        if let Err(error) = self.send_command(command) {
+            self.shared.log_event(format!("command failed: {error:#}"));
         }
     }
 
@@ -463,339 +417,560 @@ impl Player {
 
     /// Frames rendered from the file loaded last; 0 until it has loaded.
     pub fn frames_of_current_file(&self) -> u64 {
-        match self.shared.frames_before_current_file.load(Ordering::Acquire) {
+        match self
+            .shared
+            .frames_before_current_file
+            .load(Ordering::Acquire)
+        {
             u64::MAX => 0,
             before => self.frames_rendered().saturating_sub(before),
         }
     }
 
-    /// Timestamped log of notable mpv events.
+    /// Timestamped log of notable player events.
     pub fn events(&self) -> Vec<String> {
         self.shared.events.lock().clone()
     }
 
-    /// Cached, non-blocking snapshot (updated by property observers).
+    /// Current playback snapshot. Reads the live status from the player so
+    /// buffering is visible while the play thread is blocked on a slow read.
     pub fn status(&self) -> Status {
-        self.shared.status.lock().clone()
+        let mut raw = sys::BloodMpvStatus::default();
+        let rc = {
+            let _thread = BloodThread::enter();
+            sys::bloodmpv_get_status(self.handle, &mut raw)
+        };
+        if rc != 0 {
+            return self.shared.status.lock().clone();
+        }
+        let mut status = self.shared.status.lock();
+        apply_status(&mut status, &raw);
+        status.clone()
     }
 
-    /// Read an mpv property as a string (empty if unavailable).
+    /// Read a player property as a string (empty if unavailable).
     pub fn property_string(&self, name: &str) -> String {
-        self.mpv.get_property::<String>(name).unwrap_or_default()
+        let (reply, response) = sync_channel(1);
+        if self
+            .send_command(Command::GetProperty {
+                name: name.to_string(),
+                reply,
+            })
+            .is_err()
+        {
+            return String::new();
+        }
+        let value = response.recv().unwrap_or_default();
+        if value.is_empty() && name == "mpv-version" {
+            self.shared.version.clone()
+        } else {
+            value
+        }
     }
 
     /// Toggle between playing and paused.
     pub fn toggle_pause(&self) {
-        self.run("cycle", &["pause"]);
+        self.post(Command::Cycle("pause".into()));
     }
 
     /// Pause or resume.
     pub fn set_paused(&self, paused: bool) {
-        self.set("pause", paused);
+        self.post(Command::SetPaused(paused));
     }
 
     /// Seek by `secs` (negative = backwards).
     pub fn seek_relative(&self, secs: f64) {
-        self.run("seek", &[&format!("{secs}"), "relative"]);
+        self.post(Command::Seek {
+            value: secs,
+            mode: 0,
+        });
     }
 
     /// Seek to `secs` from the start.
     pub fn seek_absolute(&self, secs: f64) {
-        self.run("seek", &[&format!("{secs:.3}"), "absolute"]);
+        self.post(Command::Seek {
+            value: secs,
+            mode: 1,
+        });
     }
 
     /// Seek to `pct` percent of the duration.
     pub fn seek_percent(&self, pct: f64) {
-        self.run("seek", &[&format!("{pct:.3}"), "absolute-percent"]);
+        self.post(Command::Seek {
+            value: pct,
+            mode: 2,
+        });
     }
 
-    /// Cached track list (rebuilt on the event thread when tracks/aid/sid change).
+    /// Cached track list.
     pub fn tracks(&self) -> Vec<Track> {
         self.shared.tracks.lock().clone()
     }
-}
 
-fn read_tracks(mpv: &Mpv) -> Vec<Track> {
-    let count: i64 = mpv.get_property("track-list/count").unwrap_or(0);
-    (0..count)
-        .map(|i| {
-            let string = |key: &str| {
-                mpv.get_property::<String>(&format!("track-list/{i}/{key}"))
-                    .unwrap_or_default()
-            };
-            let (language, title, codec) = (string("lang"), string("title"), string("codec"));
-            let label = if title.is_empty() {
-                [language.as_str(), codec.as_str()]
-                    .into_iter()
-                    .filter(|s| !s.is_empty())
-                    .collect::<Vec<_>>()
-                    .join(" · ")
-            } else {
-                title.clone()
-            };
-            Track {
-                id: mpv.get_property(&format!("track-list/{i}/id")).unwrap_or(0),
-                kind: string("type"),
-                language,
-                title,
-                label,
-                selected: mpv
-                    .get_property(&format!("track-list/{i}/selected"))
-                    .unwrap_or(false),
-            }
-        })
-        .collect()
-}
-
-/// Runs on the event thread: `sub-add` blocks while the file is fetched.
-fn apply_pending_subtitles(mpv: &Mpv, shared: &Shared) {
-    let Some(pending) = shared.pending_subtitles.lock().take() else {
-        return;
-    };
-    for subtitle in &pending.external {
-        // "auto" adds without selecting; the preference decides below.
-        match mpv.command(
-            "sub-add",
-            &[&subtitle.url, "auto", &subtitle.title, &subtitle.language],
-        ) {
-            Ok(()) => shared.log_event(format!("sub-add: {}", subtitle.title)),
-            Err(e) => shared.log_event(format!("sub-add {} failed: {e:?}", subtitle.title)),
-        }
-    }
-    let tracks = read_tracks(mpv);
-    if let Some(preference) = &pending.preference
-        && let Some(choice) = choose_subtitle(&tracks, preference)
-    {
-        let result = match choice {
-            Some(id) => mpv.set_property("sid", id),
-            None => mpv.set_property("sid", "no"),
-        };
-        if let Err(e) = result {
-            shared.log_event(format!("restoring subtitle preference failed: {e:?}"));
-        }
-    }
-    *shared.tracks.lock() = read_tracks(mpv);
-}
-
-impl Player {
-    /// Cycle "aid" or "sid".
+    /// Cycle `"aid"`, `"sid"` or another cycleable property.
     pub fn cycle(&self, prop: &str) {
-        self.run("cycle", &[prop]);
+        self.post(Command::Cycle(prop.to_string()));
     }
 
     /// Select a subtitle track by id, or turn subtitles off with `None`.
     pub fn select_subtitle(&self, id: Option<i64>) -> Result<()> {
-        match id {
-            Some(id) => self.mpv.set_property("sid", id),
-            None => self.mpv.set_property("sid", "no"),
-        }
-        .map_err(|e| anyhow!("select subtitle: {e:?}"))
+        let (reply, response) = sync_channel(1);
+        self.send_command(Command::SelectTrack {
+            kind: 2,
+            id: id.unwrap_or(-1),
+            reply,
+        })?;
+        response
+            .recv()
+            .map_err(|_| anyhow!("bloodmpv play thread stopped"))??;
+        Ok(())
     }
 
     /// Set the volume in percent (clamped to 0–130).
-    pub fn set_volume(&self, v: i64) {
-        self.set("volume", v.clamp(0, 130));
+    pub fn set_volume(&self, volume: i64) {
+        self.post(Command::SetVolume(f64::from(volume.clamp(0, 130) as i32)));
     }
 
-    /// Cached (observed) volume.
+    /// Cached volume.
     pub fn volume(&self) -> i64 {
         self.shared.status.lock().volume.round() as i64
     }
 
     /// Toggle mute.
     pub fn toggle_mute(&self) {
-        self.run("cycle", &["mute"]);
+        self.post(Command::Cycle("mute".into()));
     }
 
-    /// Cached (observed) mute state.
+    /// Cached mute state.
     pub fn is_muted(&self) -> bool {
         self.shared.status.lock().muted
     }
 
     /// Stop playback and unload the file.
     pub fn stop(&self) {
-        self.run("stop", &[]);
+        self.post(Command::Stop);
     }
 }
 
 impl Drop for Player {
-    #[expect(unsafe_code, reason = "libmpv2 has no safe wrapper for mpv_wakeup")]
     fn drop(&mut self) {
         self.shared.stop.store(true, Ordering::SeqCst);
-        self.run("stop", &[]);
+        if let Some(thread) = self.play_thread.take()
+            && thread.join().is_err()
         {
-            *self.shared.dirty.lock() = true;
-            let _woken: usize = self.shared.cv.notify_all();
+            log::error!("bloodmpv play thread panicked");
         }
-        // SAFETY: `self.mpv` keeps the handle alive, and mpv_wakeup is thread-safe.
-        unsafe { sys::mpv_wakeup(self.mpv.ctx.as_ptr()) };
-        for (name, thread) in [("render", self.render_thread.take()), ("event", self.event_thread.take())] {
-            if let Some(thread) = thread
-                && thread.join().is_err()
-            {
-                log::error!("mpv {name} thread panicked");
-            }
-        }
-        // The last Arc<Mpv> drops with `self` -> libmpv2 calls mpv_destroy,
-        // which shuts the core down since no other handles exist.
+        destroy_handle(self.handle);
     }
 }
 
-// ---------------------------------------------------------------------------
-// Event thread: the only place that observes core state.
-// ---------------------------------------------------------------------------
+struct BloodThread;
 
-fn event_loop(mpv: Arc<Mpv>, shared: Arc<Shared>) {
-    let (mut dw, mut dh) = (0i64, 0i64);
-    while !shared.stop.load(Ordering::SeqCst) {
-        let Some(ev) = mpv.wait_event(0.25) else {
-            continue;
-        };
-        match ev {
-            Ok(Event::PropertyChange {
-                change,
-                reply_userdata,
-                ..
-            }) => {
-                let mut st = shared.status.lock();
-                match (reply_userdata, change) {
-                    (P_TIME, PropertyData::Double(v)) => st.position = v,
-                    (P_DURATION, PropertyData::Double(v)) => st.duration = v,
-                    (P_PAUSE, PropertyData::Flag(v)) => st.paused = v,
-                    (P_EOF, PropertyData::Flag(v)) => st.eof = v,
-                    (P_CACHE, PropertyData::Flag(v)) => st.buffering = v,
-                    (P_MUTE, PropertyData::Flag(v)) => st.muted = v,
-                    (P_VOLUME, PropertyData::Double(v)) => st.volume = v,
-                    (P_TIME, PropertyData::None) => st.position = 0.0,
-                    (P_DURATION, PropertyData::None) => st.duration = 0.0,
-                    (P_CODEC, PropertyData::None) => st.video_codec.clear(),
-                    (P_CODEC, PropertyData::Str(v)) => st.video_codec = v.to_string(),
-                    (P_W, PropertyData::Int64(v)) => st.width = v,
-                    (P_H, PropertyData::Int64(v)) => st.height = v,
-                    (P_HWDEC, PropertyData::Str(v)) => st.hwdec = v.to_string(),
-                    (P_DW, PropertyData::Int64(v)) => dw = v,
-                    (P_DH, PropertyData::Int64(v)) => dh = v,
-                    (P_DW, PropertyData::None) => dw = 0,
-                    (P_DH, PropertyData::None) => dh = 0,
-                    _ => {}
-                }
-                drop(st);
-                if matches!(reply_userdata, P_TRACKS | P_AID | P_SID) {
-                    // Event thread may block on the core; the UI never does.
-                    *shared.tracks.lock() = read_tracks(&mpv);
-                }
-                if matches!(reply_userdata, P_DW | P_DH) {
-                    let (width, height) = (u64::try_from(dw).unwrap_or(0), u64::try_from(dh).unwrap_or(0));
-                    let packed = (width << 32) | (height & 0xffff_ffff);
-                    shared.dsize.store(packed, Ordering::Release);
-                }
-            }
-            Ok(Event::StartFile) => shared.log_event("start-file".into()),
-            Ok(Event::FileLoaded) => {
-                let w: i64 = mpv.get_property("width").unwrap_or(0);
-                let h: i64 = mpv.get_property("height").unwrap_or(0);
-                let codec: String = mpv.get_property("video-codec").unwrap_or_default();
-                let dur: f64 = mpv.get_property("duration").unwrap_or(0.0);
-                shared.log_event(format!("file-loaded: {w}x{h} codec={codec} duration={dur:.1}s"));
-                let frames = shared.frames_rendered.load(Ordering::Relaxed);
-                shared.frames_before_current_file.store(frames, Ordering::Release);
-                apply_pending_subtitles(&mpv, &shared);
-            }
-            Ok(Event::VideoReconfig) => {
-                let hw: String = mpv.get_property("hwdec-current").unwrap_or_default();
-                shared.log_event(format!("video-reconfig: display {dw}x{dh} hwdec={hw}"));
-            }
-            Ok(Event::PlaybackRestart) => {
-                let pos: f64 = mpv.get_property("time-pos").unwrap_or(0.0);
-                shared.log_event(format!("playback-restart at {pos:.2}s"));
-            }
-            Ok(Event::EndFile(reason)) => shared.log_event(format!("end-file reason={reason}")),
-            Ok(Event::Shutdown) => break,
-            Ok(_) => {}
-            Err(e) => shared.log_event(format!("event error: {e:?}")),
-        }
+impl BloodThread {
+    fn enter() -> Self {
+        sys::blood_thread_enter();
+        Self
     }
 }
 
-// ---------------------------------------------------------------------------
-// Render thread: owns the GL context and calls ONLY mpv_render_* functions.
-// ---------------------------------------------------------------------------
-
-#[expect(unsafe_code, reason = "C callback for the mpv render API")]
-unsafe extern "C" fn on_mpv_update(ctx: *mut c_void) {
-    // Called from arbitrary mpv threads; must not call mpv APIs here.
-    // SAFETY: `ctx` is the `Arc<Shared>` pointer registered in render_loop, which
-    // holds that Arc until it unregisters this callback.
-    let shared = unsafe { &*(ctx as *const Shared) };
-    *shared.dirty.lock() = true;
-    let _woken: bool = shared.cv.notify_one();
-}
-
-#[expect(unsafe_code, reason = "reads mpv's static error strings")]
-fn mpv_error_message(code: i32) -> String {
-    // SAFETY: accepts any error code and returns a pointer to a static string.
-    let message = unsafe { sys::mpv_error_string(code) };
-    // SAFETY: mpv_error_string never returns null, and the string is NUL-terminated and static.
-    unsafe { CStr::from_ptr(message) }.to_string_lossy().into_owned()
-}
-
-/// Display size scaled down (keeping the aspect ratio) to fit `MAX_W` x `MAX_H`,
-/// rounded down to even dimensions of at least 2.
-fn render_size(display_width: u32, display_height: u32) -> (u32, u32) {
-    let (width, height) = (u64::from(display_width), u64::from(display_height));
-    let (max_width, max_height) = (u64::from(MAX_W), u64::from(MAX_H));
-    let (width, height) = if width <= max_width && height <= max_height {
-        (width, height)
-    } else if width * max_height >= height * max_width {
-        (max_width, height * max_width / width.max(1))
-    } else {
-        (width * max_height / height.max(1), max_height)
-    };
-    let even = |value: u64, max: u32| u32::try_from(value).unwrap_or(max).max(2) & !1;
-    (even(width, MAX_W), even(height, MAX_H))
-}
-
-struct RenderCtx(*mut sys::mpv_render_context);
-
-impl Drop for RenderCtx {
-    #[expect(unsafe_code, reason = "frees the mpv render context")]
+impl Drop for BloodThread {
     fn drop(&mut self) {
-        // SAFETY: created by mpv_render_context_create, and freed only here, while
-        // the GL context it was created on is still current.
-        unsafe { sys::mpv_render_context_free(self.0) };
+        sys::blood_thread_leave();
     }
 }
 
-#[expect(unsafe_code, reason = "calls the mpv OpenGL render API")]
-fn gl_render(rctx: &RenderCtx, framebuffer: u32, width: u32, height: u32) -> i32 {
-    let (Ok(fbo), Ok(w), Ok(h)) = (c_int::try_from(framebuffer), c_int::try_from(width), c_int::try_from(height)) else {
-        return sys::mpv_error_MPV_ERROR_INVALID_PARAMETER;
-    };
-    let mut target = sys::mpv_opengl_fbo { fbo, w, h, internal_format: gl::RGBA8 as c_int };
-    // Unflipped: row 0 of the texture is the top of the picture, matching the
-    // top-down row order of the IOSurface it is converted into.
-    let mut flip_y: c_int = 0;
-    let mut params = [
-        sys::mpv_render_param {
-            type_: sys::mpv_render_param_type_MPV_RENDER_PARAM_OPENGL_FBO,
-            data: (&raw mut target).cast::<c_void>(),
-        },
-        sys::mpv_render_param {
-            type_: sys::mpv_render_param_type_MPV_RENDER_PARAM_FLIP_Y,
-            data: (&raw mut flip_y).cast::<c_void>(),
-        },
-        sys::mpv_render_param {
-            type_: sys::mpv_render_param_type_MPV_RENDER_PARAM_INVALID,
-            data: std::ptr::null_mut(),
-        },
-    ];
-    // SAFETY: `rctx` is live and its GL context is current on this thread; every
-    // param points at locals that outlive this synchronous call.
-    unsafe { sys::mpv_render_context_render(rctx.0, params.as_mut_ptr()) }
+fn play_loop(handle: u64, shared: Arc<Shared>, commands: Receiver<Command>) {
+    let _thread = BloodThread::enter();
+    let mut pool = Nv12Pool::new();
+    let mut errors = ErrorOnce::default();
+    let mut at_eof = false;
+    while !shared.stop.load(Ordering::SeqCst) {
+        process_commands(handle, &shared, &commands, &mut at_eof);
+        if shared.stop.load(Ordering::SeqCst) {
+            break;
+        }
+        update_status(handle, &shared);
+        refresh_tracks(handle, &shared);
+        let code = sys::bloodmpv_step(handle, 16);
+        match code {
+            0 => {}
+            1 => handle_frame(handle, &shared, &mut pool, &mut errors),
+            2 => {
+                at_eof = false;
+                handle_file_loaded(handle, &shared);
+            }
+            3 => {
+                if !at_eof {
+                    at_eof = true;
+                    shared.log_event("eof".into());
+                }
+            }
+            -1 => {
+                let trap = sys::blood_last_trap_code();
+                shared.log_event(format!("bloodmpv step error/quit (trap code {trap})"));
+                break;
+            }
+            other => errors.report(&shared, format!("unexpected bloodmpv_step result {other}")),
+        }
+    }
 }
 
-/// Logs a render error once rather than for every frame, so a persistent
-/// failure cannot grow the event log without bound.
+fn process_commands(handle: u64, shared: &Shared, commands: &Receiver<Command>, at_eof: &mut bool) {
+    for command in commands.try_iter() {
+        match command {
+            Command::Load {
+                url,
+                start_secs,
+                headers,
+                reply,
+            } => {
+                *at_eof = false;
+                let result = execute_load(handle, shared, &url, start_secs, &headers);
+                let _ = reply.send(result);
+            }
+            Command::Stop => {
+                *at_eof = false;
+                let rc = sys::bloodmpv_stop(handle);
+                if rc != 0 {
+                    shared.log_event(format!("stop failed ({rc})"));
+                }
+            }
+            Command::SetPaused(paused) => {
+                let rc = sys::bloodmpv_set_paused(handle, paused);
+                if rc != 0 {
+                    shared.log_event(format!("set pause failed ({rc})"));
+                }
+            }
+            Command::Seek { value, mode } => {
+                *at_eof = false;
+                let rc = sys::bloodmpv_seek(handle, value, mode);
+                if rc != 0 {
+                    shared.log_event(format!("seek failed ({rc})"));
+                }
+            }
+            Command::SetVolume(volume) => {
+                let rc = sys::bloodmpv_set_volume(handle, volume);
+                if rc != 0 {
+                    shared.log_event(format!("set volume failed ({rc})"));
+                }
+            }
+            Command::Cycle(prop) => {
+                let rc = sys::bloodmpv_cycle(handle, prop.as_ptr(), prop.len());
+                if rc != 0 {
+                    shared.log_event(format!("cycle {prop} failed ({rc})"));
+                }
+                refresh_tracks(handle, shared);
+            }
+            Command::SelectTrack { kind, id, reply } => {
+                let rc = sys::bloodmpv_select_track(handle, kind, id);
+                let result = if rc == 0 {
+                    refresh_tracks(handle, shared);
+                    Ok(())
+                } else {
+                    Err(anyhow!("select track failed ({rc})"))
+                };
+                let _ = reply.send(result);
+            }
+            Command::GetProperty { name, reply } => {
+                let value = get_property_string(handle, &name);
+                let value = if value.is_empty() && name == "mpv-version" {
+                    shared.version.clone()
+                } else {
+                    value
+                };
+                let _ = reply.send(value);
+            }
+        }
+    }
+}
+
+fn execute_load(
+    handle: u64,
+    shared: &Shared,
+    url: &str,
+    start_secs: f64,
+    headers: &[String],
+) -> Result<()> {
+    let header_fields = headers.join(",");
+    let rc = sys::bloodmpv_load(
+        handle,
+        url.as_ptr(),
+        url.len(),
+        start_secs,
+        header_fields.as_ptr(),
+        header_fields.len(),
+    );
+    if rc != 0 {
+        bail!("bloodmpv_load failed ({rc})");
+    }
+    shared.log_event("start-file".into());
+    let pause_rc = sys::bloodmpv_set_paused(handle, false);
+    if pause_rc != 0 {
+        shared.log_event(format!("unpause after load failed ({pause_rc})"));
+    }
+    Ok(())
+}
+
+fn update_status(handle: u64, shared: &Shared) {
+    let mut raw = sys::BloodMpvStatus::default();
+    let rc = sys::bloodmpv_get_status(handle, &mut raw);
+    if rc != 0 {
+        return;
+    }
+    let mut status = shared.status.lock();
+    apply_status(&mut status, &raw);
+}
+
+fn apply_status(status: &mut Status, raw: &sys::BloodMpvStatus) {
+    status.position = raw.position;
+    status.duration = raw.duration;
+    status.volume = raw.volume;
+    status.width = raw.width;
+    status.height = raw.height;
+    status.paused = raw.paused != 0;
+    status.eof = raw.eof != 0;
+    status.buffering = raw.buffering != 0;
+    status.muted = raw.muted != 0;
+}
+
+fn get_property_string(handle: u64, name: &str) -> String {
+    let mut buffer = vec![0u8; 8192];
+    let length = sys::bloodmpv_get_property_string(
+        handle,
+        name.as_ptr(),
+        name.len(),
+        buffer.as_mut_ptr(),
+        buffer.len(),
+    );
+    if length > buffer.len() {
+        let target = length.min(1024 * 1024);
+        buffer.resize(target, 0);
+        let length = sys::bloodmpv_get_property_string(
+            handle,
+            name.as_ptr(),
+            name.len(),
+            buffer.as_mut_ptr(),
+            buffer.len(),
+        );
+        let take = length.min(buffer.len());
+        return c_field_string(&buffer[..take]);
+    }
+    let take = length.min(buffer.len());
+    c_field_string(&buffer[..take])
+}
+
+fn c_field_string(bytes: &[u8]) -> String {
+    let end = bytes
+        .iter()
+        .position(|&byte| byte == 0)
+        .unwrap_or(bytes.len());
+    String::from_utf8_lossy(&bytes[..end]).into_owned()
+}
+
+fn read_tracks(handle: u64) -> Vec<Track> {
+    let count = sys::bloodmpv_track_count(handle);
+    let mut tracks = Vec::new();
+    for index in 0..count {
+        let mut raw = sys::BloodMpvTrack::default();
+        if sys::bloodmpv_get_track(handle, index, &mut raw) != 0 {
+            continue;
+        }
+        let language = c_field_string(&raw.lang);
+        let title = c_field_string(&raw.title);
+        let codec = c_field_string(&raw.codec);
+        let label = if title.is_empty() {
+            [language.as_str(), codec.as_str()]
+                .into_iter()
+                .filter(|part| !part.is_empty())
+                .collect::<Vec<_>>()
+                .join(" · ")
+        } else {
+            title.clone()
+        };
+        let kind = match raw.kind {
+            0 => "video",
+            1 => "audio",
+            2 => "sub",
+            _ => "",
+        };
+        tracks.push(Track {
+            id: raw.id,
+            kind: kind.to_string(),
+            language,
+            title,
+            label,
+            selected: raw.selected != 0,
+        });
+    }
+    tracks
+}
+
+fn refresh_tracks(handle: u64, shared: &Shared) {
+    *shared.tracks.lock() = read_tracks(handle);
+}
+
+fn handle_file_loaded(handle: u64, shared: &Shared) {
+    update_status(handle, shared);
+    let codec = get_property_string(handle, "video-codec");
+    let hwdec = get_property_string(handle, "hwdec-current");
+    let (width, height, duration) = {
+        let mut status = shared.status.lock();
+        status.video_codec = codec.clone();
+        status.hwdec = hwdec.clone();
+        (status.width, status.height, status.duration)
+    };
+    shared.log_event(format!(
+        "file-loaded: {width}x{height} codec={codec} duration={duration:.1}s"
+    ));
+    let frames = shared.frames_rendered.load(Ordering::Relaxed);
+    shared
+        .frames_before_current_file
+        .store(frames, Ordering::Release);
+    apply_pending_subtitles(handle, shared);
+    refresh_tracks(handle, shared);
+}
+
+fn apply_pending_subtitles(handle: u64, shared: &Shared) {
+    let Some(pending) = shared.pending_subtitles.lock().take() else {
+        return;
+    };
+    for subtitle in &pending.external {
+        match fetch_subtitle(subtitle, &pending.headers) {
+            Ok(data) => {
+                let format = subtitle_format(&subtitle.url);
+                let id = sys::bloodmpv_add_subtitle_data(
+                    handle,
+                    data.as_ptr(),
+                    data.len(),
+                    format.as_ptr(),
+                    format.len(),
+                    subtitle.title.as_ptr(),
+                    subtitle.title.len(),
+                    subtitle.language.as_ptr(),
+                    subtitle.language.len(),
+                );
+                if id >= 0 {
+                    shared.log_event(format!("sub-add: {} (track {id})", subtitle.title));
+                } else {
+                    shared.log_event(format!("sub-add {} failed ({id})", subtitle.title));
+                }
+            }
+            Err(error) => shared.log_event(format!("sub-add {} failed: {error:#}", subtitle.title)),
+        }
+    }
+    let tracks = read_tracks(handle);
+    if let Some(preference) = &pending.preference
+        && let Some(choice) = choose_subtitle(&tracks, preference)
+    {
+        let rc = sys::bloodmpv_select_track(handle, 2, choice.unwrap_or(-1));
+        if rc != 0 {
+            shared.log_event(format!("restoring subtitle preference failed ({rc})"));
+        }
+    }
+    *shared.tracks.lock() = read_tracks(handle);
+}
+
+fn fetch_subtitle(subtitle: &ExternalSubtitle, headers: &[String]) -> Result<Vec<u8>> {
+    let mut request = ureq::get(&subtitle.url);
+    for header in headers {
+        if let Some((name, value)) = header.split_once(':') {
+            request = request.set(name.trim(), value.trim());
+        }
+    }
+    let response = request
+        .call()
+        .map_err(|error| anyhow!("fetch {}: {error}", subtitle.title))?;
+    let mut data = Vec::new();
+    let mut reader = response.into_reader();
+    let _bytes = reader.read_to_end(&mut data)?;
+    if data.is_empty() {
+        bail!("empty subtitle response");
+    }
+    Ok(data)
+}
+
+fn subtitle_format(url: &str) -> String {
+    let path = url::Url::parse(url)
+        .map(|parsed| parsed.path().to_ascii_lowercase())
+        .unwrap_or_else(|_| url.to_ascii_lowercase());
+    let extension = path.rsplit('.').next().unwrap_or_default();
+    match extension {
+        "ass" => "ass",
+        "ssa" => "ssa",
+        "vtt" | "webvtt" => "vtt",
+        _ => "srt",
+    }
+    .to_string()
+}
+
+fn handle_frame(handle: u64, shared: &Shared, pool: &mut Nv12Pool, errors: &mut ErrorOnce) {
+    let mut view = sys::BloodMpvFrameView::default();
+    if !sys::bloodmpv_lock_latest_frame(handle, &mut view) {
+        return;
+    }
+    let uploaded = upload_frame_view(&view, pool);
+    sys::bloodmpv_unlock_latest_frame(handle);
+    let (width, height, pixel_buffer) = match uploaded {
+        Ok(frame) => frame,
+        Err(error) => {
+            errors.report(shared, format!("NV12 upload: {error:#}"));
+            return;
+        }
+    };
+    publish_frame(shared, width, height, pixel_buffer);
+}
+
+#[expect(
+    unsafe_code,
+    reason = "borrows the locked libbloodmpv NV12 plane memory"
+)]
+fn upload_frame_view(
+    view: &sys::BloodMpvFrameView,
+    pool: &mut Nv12Pool,
+) -> Result<(u32, u32, CVPixelBuffer)> {
+    let _sequence = view.seq;
+    let (width, height) = (view.width, view.height);
+    if width == 0 || height == 0 {
+        bail!("empty frame {width}x{height}");
+    }
+    if view.y_ptr.is_null() || view.uv_ptr.is_null() {
+        bail!("null frame plane pointer");
+    }
+    let y_stride = usize::try_from(view.y_stride)?;
+    let uv_stride = usize::try_from(view.uv_stride)?;
+    let height_usize = usize::try_from(height)?;
+    let chroma_height = height_usize.div_ceil(2);
+    let y_length = y_stride
+        .checked_mul(height_usize)
+        .ok_or_else(|| anyhow!("Y plane size overflow"))?;
+    let uv_length = uv_stride
+        .checked_mul(chroma_height)
+        .ok_or_else(|| anyhow!("UV plane size overflow"))?;
+    // SAFETY: `bloodmpv_lock_latest_frame` returned true, so both plane
+    // pointers stay valid until `bloodmpv_unlock_latest_frame`; the lengths are
+    // derived from the view's own dimensions and strides.
+    let y_plane = unsafe { std::slice::from_raw_parts(view.y_ptr, y_length) };
+    let uv_plane = unsafe { std::slice::from_raw_parts(view.uv_ptr, uv_length) };
+    let pixel_buffer = pool.upload_nv12(width, height, y_plane, y_stride, uv_plane, uv_stride)?;
+    Ok((width, height, pixel_buffer))
+}
+
+fn publish_frame(shared: &Shared, width: u32, height: u32, pixel_buffer: CVPixelBuffer) {
+    let seq = shared.frames_rendered.fetch_add(1, Ordering::Relaxed) + 1;
+    *shared.latest.lock() = Some(Arc::new(VideoFrame {
+        width,
+        height,
+        pixel_buffer,
+        seq,
+    }));
+    let callback = shared.on_frame.lock().clone();
+    if let Some(callback) = callback {
+        callback();
+    }
+}
+
+/// Logs an error once rather than for every frame, so a persistent failure
+/// cannot grow the event log without bound.
 #[derive(Default)]
 struct ErrorOnce(Option<String>);
 
@@ -806,131 +981,6 @@ impl ErrorOnce {
             self.0 = Some(message);
         }
     }
-}
-
-#[expect(unsafe_code, reason = "owns the mpv render context (C API)")]
-fn render_loop(mpv: Arc<Mpv>, shared: Arc<Shared>, ready: std::sync::mpsc::Sender<Result<()>>) {
-    let fail = |error: anyhow::Error| {
-        let message = format!("{error:#}");
-        if ready.send(Err(error)).is_err() {
-            log::error!("render thread setup failed after Player::new gave up: {message}");
-        }
-    };
-    // Declared before `rctx`, so they drop after it: mpv frees its GL objects
-    // while the context is still current.
-    let (gl_context, mut converter) = match GlContext::new_current()
-        .and_then(|context| Nv12Converter::new(&context).map(|converter| (context, converter)))
-    {
-        Ok(setup) => setup,
-        Err(e) => return fail(e.context("OpenGL setup for video failed")),
-    };
-    let mut init = sys::mpv_opengl_init_params {
-        get_proc_address: Some(crate::gpu_video::mpv_get_proc_address),
-        get_proc_address_ctx: std::ptr::null_mut(),
-    };
-    let mut params = [
-        sys::mpv_render_param {
-            type_: sys::mpv_render_param_type_MPV_RENDER_PARAM_API_TYPE,
-            data: c"opengl".as_ptr() as *mut c_void,
-        },
-        sys::mpv_render_param {
-            type_: sys::mpv_render_param_type_MPV_RENDER_PARAM_OPENGL_INIT_PARAMS,
-            data: (&raw mut init).cast::<c_void>(),
-        },
-        sys::mpv_render_param {
-            type_: sys::mpv_render_param_type_MPV_RENDER_PARAM_INVALID,
-            data: std::ptr::null_mut(),
-        },
-    ];
-    let mut raw: *mut sys::mpv_render_context = std::ptr::null_mut();
-    // SAFETY: `mpv` is a live handle, `raw` is a valid out-pointer, `params` is
-    // terminated by MPV_RENDER_PARAM_INVALID, and the GL context is current.
-    let rc = unsafe { sys::mpv_render_context_create(&mut raw, mpv.ctx.as_ptr(), params.as_mut_ptr()) };
-    // From here on the render thread never touches `mpv` (client API) again.
-    drop(mpv);
-    if rc < 0 || raw.is_null() {
-        return fail(anyhow!("mpv_render_context_create(opengl) failed: {}", mpv_error_message(rc)));
-    }
-    let rctx = RenderCtx(raw);
-    // SAFETY: `shared` (an Arc held until the callback is cleared below) outlives
-    // every call mpv makes to `on_mpv_update`.
-    unsafe {
-        sys::mpv_render_context_set_update_callback(rctx.0, Some(on_mpv_update), Arc::as_ptr(&shared) as *mut c_void);
-    }
-    shared.log_event("OpenGL render context created (frames -> NV12 IOSurface -> Metal)".into());
-    if ready.send(Ok(())).is_err() {
-        // Player::new is gone, so nobody will ever stop this thread.
-        return;
-    }
-
-    let mut errors = ErrorOnce::default();
-    while !shared.stop.load(Ordering::SeqCst) {
-        {
-            let mut dirty = shared.dirty.lock();
-            if !*dirty {
-                let _timed_out = shared.cv.wait_for(&mut dirty, Duration::from_millis(100));
-            }
-            *dirty = false;
-        }
-        if shared.stop.load(Ordering::SeqCst) {
-            break;
-        }
-        // SAFETY: `rctx` is live, and only this thread uses it.
-        let flags = unsafe { sys::mpv_render_context_update(rctx.0) };
-        if flags & (sys::mpv_render_update_flag_MPV_RENDER_UPDATE_FRAME as u64) == 0 {
-            continue;
-        }
-
-        let packed = shared.dsize.load(Ordering::Acquire);
-        let (dw, dh) = ((packed >> 32) as u32, (packed & 0xffff_ffff) as u32);
-        // Size not known yet (or audio-only): still consume the frame so the VO
-        // never waits on us, into a tiny target that is not published.
-        let publish = dw != 0 && dh != 0;
-        let (w, h) = if publish { render_size(dw, dh) } else { (16, 16) };
-        let framebuffer = match converter.target(w, h) {
-            Ok(framebuffer) => framebuffer,
-            Err(e) => {
-                errors.report(&shared, format!("render target {w}x{h}: {e:#}"));
-                continue;
-            }
-        };
-        let rc = gl_render(&rctx, framebuffer, w, h);
-        if rc < 0 {
-            errors.report(&shared, format!("render error: {}", mpv_error_message(rc)));
-            continue;
-        }
-        if !publish {
-            continue;
-        }
-        let pixel_buffer = match converter.convert() {
-            Ok(pixel_buffer) => pixel_buffer,
-            Err(e) => {
-                errors.report(&shared, format!("NV12 conversion: {e:#}"));
-                continue;
-            }
-        };
-
-        let seq = shared.frames_rendered.fetch_add(1, Ordering::Relaxed) + 1;
-        *shared.latest.lock() = Some(Arc::new(VideoFrame {
-            width: w,
-            height: h,
-            pixel_buffer,
-            seq,
-        }));
-        // Clone the callback out of the lock before invoking it.
-        let cb = shared.on_frame.lock().clone();
-        if let Some(cb) = cb {
-            cb();
-        }
-    }
-    // Detach callback before freeing, so mpv never calls into a dead Shared.
-    // SAFETY: `rctx` is still live; clearing the callback has no other preconditions.
-    unsafe {
-        sys::mpv_render_context_set_update_callback(rctx.0, None, std::ptr::null_mut());
-    }
-    drop(rctx);
-    drop(converter);
-    drop(gl_context);
 }
 
 /// CPU view of a frame's NV12 planes (proof artifacts and tests only).
@@ -944,7 +994,11 @@ struct Nv12Planes<'a> {
 impl Nv12Planes<'_> {
     /// `(y, cb, cr)` at pixel `(x, y)`; out-of-range reads give black.
     fn sample(&self, x: usize, y: usize) -> (u8, u8, u8) {
-        let luma = self.luma.get(y * self.luma_stride + x).copied().unwrap_or(0);
+        let luma = self
+            .luma
+            .get(y * self.luma_stride + x)
+            .copied()
+            .unwrap_or(0);
         let chroma = (y / 2) * self.chroma_stride + (x / 2) * 2;
         let cb = self.chroma.get(chroma).copied().unwrap_or(128);
         let cr = self.chroma.get(chroma + 1).copied().unwrap_or(128);
@@ -967,7 +1021,8 @@ impl VideoFrame {
             if base.is_null() {
                 return &[];
             }
-            let length = buffer.get_bytes_per_row_of_plane(index) * buffer.get_height_of_plane(index);
+            let length =
+                buffer.get_bytes_per_row_of_plane(index) * buffer.get_height_of_plane(index);
             // SAFETY: see above; the slice is only read.
             unsafe { std::slice::from_raw_parts(base.cast::<u8>(), length) }
         };
@@ -994,7 +1049,11 @@ impl VideoFrame {
             for y in 0..height {
                 for x in 0..width {
                     let (luma, cb, cr) = planes.sample(x, y);
-                    let (luma, cb, cr) = (f32::from(luma), f32::from(cb) - 128.0, f32::from(cr) - 128.0);
+                    let (luma, cb, cr) = (
+                        f32::from(luma),
+                        f32::from(cb) - 128.0,
+                        f32::from(cr) - 128.0,
+                    );
                     let channel = |value: f32| value.round().clamp(0.0, 255.0) as u8;
                     rgba.extend_from_slice(&[
                         channel(luma + 1.402 * cr),
@@ -1006,7 +1065,8 @@ impl VideoFrame {
             }
             rgba
         })?;
-        let img = image::RgbaImage::from_raw(self.width, self.height, rgba).ok_or_else(|| anyhow!("bad frame buffer"))?;
+        let img = image::RgbaImage::from_raw(self.width, self.height, rgba)
+            .ok_or_else(|| anyhow!("bad frame buffer"))?;
         img.save(path)?;
         Ok(())
     }
@@ -1050,6 +1110,23 @@ impl VideoFrame {
 }
 
 #[cfg(test)]
+fn render_size(display_width: u32, display_height: u32) -> (u32, u32) {
+    const MAX_W: u32 = 1920;
+    const MAX_H: u32 = 1080;
+    let (width, height) = (u64::from(display_width), u64::from(display_height));
+    let (max_width, max_height) = (u64::from(MAX_W), u64::from(MAX_H));
+    let (width, height) = if width <= max_width && height <= max_height {
+        (width, height)
+    } else if width * max_height >= height * max_width {
+        (max_width, height * max_width / width.max(1))
+    } else {
+        (width * max_height / height.max(1), max_height)
+    };
+    let even = |value: u64, max: u32| u32::try_from(value).unwrap_or(max).max(2) & !1;
+    (even(width, MAX_W), even(height, MAX_H))
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
 
@@ -1064,24 +1141,50 @@ mod tests {
     }
 
     fn preference(language: &str, title: &str) -> SubtitlePreference {
-        SubtitlePreference::Track { language: language.into(), title: title.into() }
+        SubtitlePreference::Track {
+            language: language.into(),
+            title: title.into(),
+        }
     }
 
     #[test]
     fn choose_subtitle_matches_preference() {
         let tracks = [
-            Track { id: 1, kind: "audio".into(), language: "vie".into(), ..Default::default() },
+            Track {
+                id: 1,
+                kind: "audio".into(),
+                language: "vie".into(),
+                ..Default::default()
+            },
             subtitle(1, "eng", "English - Hearing Impaired - SUBRIP - External"),
             subtitle(2, "vie", "Vietnamese - SUBRIP - External"),
             subtitle(3, "eng", "English - SUBRIP - External"),
         ];
-        assert_eq!(choose_subtitle(&tracks, &SubtitlePreference::Off), Some(None));
-        assert_eq!(choose_subtitle(&tracks, &preference("vie", "Vietnamese - SUBRIP - External")), Some(Some(2)));
-        assert_eq!(choose_subtitle(&tracks, &preference("eng", "English - SUBRIP - External")), Some(Some(3)));
+        assert_eq!(
+            choose_subtitle(&tracks, &SubtitlePreference::Off),
+            Some(None)
+        );
+        assert_eq!(
+            choose_subtitle(
+                &tracks,
+                &preference("vie", "Vietnamese - SUBRIP - External")
+            ),
+            Some(Some(2))
+        );
+        assert_eq!(
+            choose_subtitle(&tracks, &preference("eng", "English - SUBRIP - External")),
+            Some(Some(3))
+        );
         // Next episode lacks the exact title: fall back to the same language.
-        assert_eq!(choose_subtitle(&tracks, &preference("vie", "Vietnamese - ASS - External")), Some(Some(2)));
+        assert_eq!(
+            choose_subtitle(&tracks, &preference("vie", "Vietnamese - ASS - External")),
+            Some(Some(2))
+        );
         assert_eq!(choose_subtitle(&tracks, &preference("fre", "French")), None);
-        assert_eq!(choose_subtitle(&tracks, &preference("", "Commentary")), None);
+        assert_eq!(
+            choose_subtitle(&tracks, &preference("", "Commentary")),
+            None
+        );
     }
     #[test]
     fn render_size_fits_1080p_and_stays_even() {

@@ -42,13 +42,14 @@ A native macOS Jellyfin client built with GPUI, with playback through libmpv.
 
 ## Requirements
 
-- The app and DMG run on macOS 13 Ventura or later, with no mpv installed.
+- The app and DMG run on macOS 14.4 Sonoma or later, with no mpv installed.
 - To build: Rust 1.100 (`mise install`) and the Xcode command line tools.
   `cargo run`/`make test` link Homebrew's mpv 0.42+ (`brew install mpv`).
-  `make app`/`make dmg` build libmpv 0.42 and its dependencies from source
-  for macOS 13 (`scripts/build-libmpv.sh`, a few minutes the first time) and
-  copy them into the app bundle, since Homebrew's libraries only run on the
-  macOS version they were built for.
+  `make app`/`make dmg` build libbloodmpv and its dependencies from source
+  for macOS 14.4 (`scripts/build-bloodmpv.sh`, a few minutes the first time)
+  and copy them into the app bundle, since Homebrew's libraries only run on
+  the macOS version they were built for and the Blood toolchain requires
+  macOS 14.4+.
 
 ## Build & run
 

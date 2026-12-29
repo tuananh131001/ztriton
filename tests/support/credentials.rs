@@ -4,14 +4,48 @@
 //! git-ignored `.env` at the repository root (see `.env.example`), so the
 //! tests run the same from `cargo test`, `make test` or an editor.
 
+#![allow(dead_code)] // each test binary includes this module and uses only part of it.
+
 use anyhow::{Context, Result};
 use std::collections::HashMap;
 use std::path::Path;
+use ztriton::jellyfin::Jellyfin;
 
 pub struct Credentials {
     pub url: String,
     pub user: String,
     pub password: String,
+}
+
+/// Authenticate with `.env`/environment credentials when present, otherwise
+/// resume the app's saved Keychain session (read-only). `Ok(None)` when
+/// neither is configured, so callers can skip.
+pub fn connect() -> Result<Option<Jellyfin>> {
+    if let Some(credentials) = load()? {
+        return Ok(Some(Jellyfin::login(&credentials.url, &credentials.user, &credentials.password)?));
+    }
+    let Some(login) = ztriton::keychain::load()? else {
+        return Ok(None);
+    };
+    let Some(session) = login.session else {
+        return Ok(None);
+    };
+    Ok(Some(Jellyfin::resume_session(&login.server, &session.user_id, &session.token)?))
+}
+
+/// Like [`connect`], but against `base` (for example a local test proxy),
+/// reusing the same environment login or Keychain session token.
+pub fn connect_to(base: &str) -> Result<Option<Jellyfin>> {
+    if let Some(credentials) = load()? {
+        return Ok(Some(Jellyfin::login(base, &credentials.user, &credentials.password)?));
+    }
+    let Some(login) = ztriton::keychain::load()? else {
+        return Ok(None);
+    };
+    let Some(session) = login.session else {
+        return Ok(None);
+    };
+    Ok(Some(Jellyfin::resume_session(base, &session.user_id, &session.token)?))
 }
 
 /// `Ok(None)` when no server is configured, so callers can skip.
@@ -23,7 +57,11 @@ pub fn load() -> Result<Option<Credentials>> {
     };
     let user = value("JELLYFIN_USER").context("JELLYFIN_URL is set but JELLYFIN_USER is not")?;
     let password = value("JELLYFIN_PASSWORD").unwrap_or_default();
-    Ok(Some(Credentials { url, user, password }))
+    Ok(Some(Credentials {
+        url,
+        user,
+        password,
+    }))
 }
 
 /// `KEY=value` lines; blank lines and `#` comments are ignored, and one pair
@@ -43,7 +81,9 @@ fn read_env_file(path: &Path) -> Result<HashMap<String, String>> {
             let key = key.trim().trim_start_matches("export ").trim();
             let value = value.trim();
             let unquoted = ['"', '\''].iter().find_map(|quote| {
-                value.strip_prefix(*quote).and_then(|v| v.strip_suffix(*quote))
+                value
+                    .strip_prefix(*quote)
+                    .and_then(|v| v.strip_suffix(*quote))
             });
             (key.to_string(), unquoted.unwrap_or(value).to_string())
         })
